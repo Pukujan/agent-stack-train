@@ -288,14 +288,52 @@ jobs:
       # One problem sentence, the template's sections, a before-and-after
       # picture and the issue it belongs to (#47). Editing the description
       # reruns it; a push to main has no body, so the job passes there.
+      # The plain card and the picture (#134) are warnings only: they show as
+      # annotations on the pull request and never change the exit code.
       - name: The description follows the pull-request template
         if: github.event_name == 'pull_request'
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BODY: ${{ github.event.pull_request.body }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
           printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
-          PYTHONPATH=pcm/src python -m continuity pr-check --body-file "$RUNNER_TEMP/pr-body.md" --branch "$BRANCH"
+          gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[].filename' > "$RUNNER_TEMP/files.txt" || true
+          private=(); [ "$PRIVATE" = "true" ] && private=(--private)
+          set +e
+          PYTHONPATH=pcm/src python -m continuity pr-check --body-file "$RUNNER_TEMP/pr-body.md" --branch "$BRANCH" \
+            --author "$AUTHOR" --association "$ASSOCIATION" --files-file "$RUNNER_TEMP/files.txt" "${private[@]}" \
+            > "$RUNNER_TEMP/pr-check.txt"
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/pr-check.txt"
+          sed -n 's/^WARNING: /::warning title=Pull request description::/p' "$RUNNER_TEMP/pr-check.txt"
+          exit $status
+
+  pr-review-fixtures:
+    name: pull-request review fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Good and bad pull requests, receipts and issue pairs (#134), including a
+      # weak agent's mislabeled, overclaiming pull request, must be classified
+      # as their fixtures say. The publish script must at least parse.
+      - name: The review classifies every fixture
+        working-directory: pcm
+        run: PYTHONPATH=src python -m unittest tests.test_pr_review -v
+
+      - name: The picture publishing script parses
+        run: bash -n scripts/pr_assets_publish.sh
 
   lifecycle-model:
     name: lifecycle model (TLA+)
@@ -326,7 +364,7 @@ jobs:
   gates:
     name: gates
     if: always()
-    needs: [train, pcm-quality, pcm-test, cgm, acs, oio-windows, oio, secrets, owning-issue, pr-shape, lifecycle-model]
+    needs: [train, pcm-quality, pcm-test, cgm, acs, oio-windows, oio, secrets, owning-issue, pr-shape, pr-review-fixtures, lifecycle-model]
     runs-on: ubuntu-latest
     steps:
       - name: Require every component's jobs green

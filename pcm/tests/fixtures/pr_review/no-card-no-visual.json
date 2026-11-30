@@ -1,0 +1,59 @@
+{
+  "why": "A description in the older reader-first shape: it passes pr-check but has no card and shows nothing.",
+  "expect": [
+    "card-missing",
+    "visual-missing"
+  ],
+  "absent": [
+    "receipt-missing"
+  ],
+  "data": {
+    "repo": "acme/map",
+    "private": false,
+    "pr": {
+      "number": 44,
+      "title": "Fix search case",
+      "body": "Checkpoints could not be published from a component folder.\n\n## Human outcome\n\nCheckpoints publish.\n\n## Before and after\n\n**Before:** refused. **After:** published.\n\n## Change and scope\n\nOne function.\n\n## What stays unchanged\n\nEverything else.\n\n## Verification\n\nRan the suite.\n\nCloses #12\n",
+      "author": "jliu7",
+      "author_association": "MEMBER",
+      "head_sha": "3f2a9c1d7e5b4a6f8c0d2e4f6a8b0c2d4e6f8a0b",
+      "head_ref": "fix/12-search-case",
+      "labels": []
+    },
+    "files": [
+      {
+        "path": "src/search/normalize.ts",
+        "patch": "@@ -1,3 +1,3 @@\n-export function normalizeQuery(q) { return q.trim() }\n+export function normalizeQuery(q) { return q.trim().toLowerCase() }"
+      },
+      {
+        "path": "src/search/normalize.test.ts",
+        "patch": "+it('ignores case', () => {})"
+      }
+    ],
+    "checks": [
+      {
+        "name": "test",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "name": "lint",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "issues": {
+      "12": {
+        "number": 12,
+        "title": "Station search finds nothing when the name is typed in lower case",
+        "state": "open",
+        "labels": [
+          {
+            "name": "bug"
+          }
+        ],
+        "body": "Typing `union sq` in the map search shows \"No stations found\". Typing `Union Sq` works. The search query normalize step seems to compare the station name exactly.\n\n### Plain steps\n\n1. Open the map.\n2. Type `union sq` in the search box.\n3. Union Sq appears in the results.\n"
+      }
+    }
+  }
+}

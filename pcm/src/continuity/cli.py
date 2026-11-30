@@ -30,6 +30,7 @@ from .contributor import (
 )
 from .current_size import archive_current, current_size_errors
 from .pr_check import branch_issue, check_pr_body
+from .pr_commands import add_card_arguments, add_parsers, card_warnings, dispatch
 
 PROTOCOL_VERSION = "0.1.0-draft"
 CONTRIBUTOR_DESCRIPTOR_FILENAME = "contributor.json"
@@ -719,7 +720,17 @@ This template records context; it does not automatically synchronize this issue 
 
 
 def github_pr_template() -> str:
-    return f"""<!-- Start with one problem sentence a newcomer can follow: what was wrong, and what it cost. Keep it above every heading; `continuity pr-check` fails a description that opens with a heading or an issue reference. -->
+    return f"""<!-- The plain card. Above the table, write one or two sentences a person who never reads code can follow: what was wrong for them, and what is different now. Keep the sentence above every heading; `continuity pr-check` fails a description that opens with a heading, a table or an issue reference. The card's rows are checked too, as warnings only. -->
+
+| | |
+| --- | --- |
+| **Opened by** | your GitHub login, then owner, collaborator or community |
+| **Written by** | a person, or an agent for a person: name the model and the tool |
+| **Proven** | what you ran or looked at and saw work |
+| **Assumed** | what you believe but did not check |
+| **Not done** | what this leaves for later, or nothing |
+| **Feedback wanted** | the one kind of feedback you want |
+| **Answers** | Closes #N or Refs #N |
 
 <!-- {GITHUB_ISSUE_LIFECYCLE_GUIDANCE} The pull request that finishes a leaf issue says `Closes #<number>`; `Refs #<number>` is for partial progress. -->
 
@@ -730,6 +741,14 @@ What changed for the person or project?
 ## Before and after
 
 **Before:** what happened, step by step. **After:** what happens now.
+
+<!-- Show the change; its size decides how much, never whether. `continuity pr-check` warns when nothing here shows it.
+- Tiny fix: a cropped before-and-after screenshot, the old and new text in a ```diff block, or a small table: what you do | before | now.
+- A screen changes: real screenshots from the running app, before and now. The pr-assets workflow can take and post them.
+- A new flow: screenshots or a short recording, plus a mermaid diagram of the steps.
+- Data handling: a mermaid diagram of where the data goes, plus a table from a test run.
+- Numbers: a before-and-after table or a chart.
+Mermaid and tables need no storage. Never drag a file into a private repository's pull request: GitHub gives it a link anyone can open. -->
 
 When the flow has 4 or more steps or 2 or more branches, add a mermaid diagram inside `<details>` next to this text: `graph TD`, at most 8 nodes, labels of 6 words or fewer.
 
@@ -745,6 +764,11 @@ Name the behavior, files, or ownership that stay unchanged, so reviewers can see
 
 List focused commands and observed results. Link the CI run; do not paste full logs.
 
+<!-- Let your tools write the receipt: `continuity verify-receipt run --name "unit tests" --ci-check "<CI check name>" -- <command>` for each check, then paste `continuity verify-receipt render`. CI compares it with its own results for the same commit. -->
+
+<details>
+<summary>Stack bookkeeping</summary>
+
 ## Evidence and provenance (when relevant)
 
 - Task ID and leaf owning issue, parent ancestry and dependencies (or explicitly none):
@@ -752,12 +776,7 @@ List focused commands and observed results. Link the CI run; do not paste full l
 - Direct citations or reproducible artifact:
 - What remains unknown:
 
-<details>
-<summary>Reproduction details or extended technical notes (only when useful)</summary>
-
-Add exact commands, configuration, inputs, results, and limitations here when they are needed to verify the claim.
-
-</details>
+Reproduction details or extended technical notes (only when useful): add exact commands, configuration, inputs, results, and limitations here when they are needed to verify the claim.
 
 ## Continuity closeout
 
@@ -768,6 +787,8 @@ Add exact commands, configuration, inputs, results, and limitations here when th
 - One next action or explicit completion:
 
 This template records context; it does not automatically synchronize this pull request with issues or checkpoints.
+
+</details>
 """ + "\n" + GITHUB_PROGRESSION_GUIDANCE + "\n" + ISSUE_LOG_FORMAT_GUIDANCE + "\n"
 
 
@@ -4139,6 +4160,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_check.add_argument("--body-file", required=True, help="the description, or - for standard input")
     p_pr_check.add_argument("--branch", default="", help="head branch; its issue number is the owning issue")
     p_pr_check.add_argument("--issue", type=int, help="owning issue number (overrides the branch's)")
+    add_card_arguments(p_pr_check)
+    add_parsers(sub)
 
     p_task = sub.add_parser("task")
     task_sub = p_task.add_subparsers(dest="task_command", required=True)
@@ -4360,10 +4383,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: {error}")
             return 1 if remaining else 0
 
+        handled = dispatch(args)
+        if handled is not None:
+            return handled
         if args.command == "pr-check":
             body = sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_text(encoding="utf-8")
             owning = args.issue if args.issue is not None else branch_issue(args.branch)
             errors, warnings = check_pr_body(body, owning)
+            # The plain card and the picture are warnings only (#134): they never change the exit code.
+            warnings = warnings + card_warnings(args, body)
             for warning in warnings:
                 print(f"WARNING: {warning}")
             for error in errors:

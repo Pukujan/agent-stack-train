@@ -1,0 +1,52 @@
+{
+  "why": "A screen change with real before-and-now screenshots on the repository's own pr-assets branch, linked by a commit-pinned address.",
+  "expect": [],
+  "absent": [
+    "*"
+  ],
+  "data": {
+    "repo": "acme/map",
+    "private": true,
+    "pr": {
+      "number": 49,
+      "title": "feat: a clear button in the search box",
+      "body": "Riders had to delete a search letter by letter; now one tap clears it.\n\n| | |\n| --- | --- |\n| **Opened by** | @jliu7, collaborator |\n| **Written by** | an agent for @jliu7: Claude Sonnet in Claude Code |\n| **Proven** | the search tests pass, and typing `union sq` finds Union Sq on my phone |\n| **Assumed** | other languages' letters behave the same |\n| **Not done** | accents (\u00e9) are left for #13 |\n| **Feedback wanted** | is ignoring case enough, or should spaces be ignored too? |\n| **Answers** | Closes #20 |\n\n## Human outcome\n\nA rider who types a station name in lower case finds it.\n\n## Before and after\n\n| Before | Now |\n| --- | --- |\n| ![before](https://github.com/acme/map/blob/5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c/3f2a9c1d7e5b/before-search.png?raw=true) | ![now](https://github.com/acme/map/blob/5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c/3f2a9c1d7e5b/after-search.png?raw=true) |\n\n## Change and scope\n\n`src/search/SearchBox.tsx` gains a clear button.\n\n## What stays unchanged\n\nRanking and the map.\n\n## Verification\n\nUnit tests, recorded in the receipt below.\n\n<details>\n<summary>Verification receipt</summary>\n\n```verification-receipt\n{\n  \"schema\": \"continuity.verification-receipt.v1\",\n  \"commit\": \"3f2a9c1d7e5b4a6f8c0d2e4f6a8b0c2d4e6f8a0b\",\n  \"checks\": [\n    {\n      \"name\": \"search tests\",\n      \"command\": \"npm test -- search\",\n      \"result\": \"pass\",\n      \"passed\": 14,\n      \"failed\": 0,\n      \"ci_check\": \"test\"\n    }\n  ]\n}\n```\n\n</details>",
+      "author": "jliu7",
+      "author_association": "COLLABORATOR",
+      "head_sha": "3f2a9c1d7e5b4a6f8c0d2e4f6a8b0c2d4e6f8a0b",
+      "head_ref": "feat/20-clear-button",
+      "labels": []
+    },
+    "files": [
+      {
+        "path": "src/search/SearchBox.tsx",
+        "patch": "+<button>clear</button>"
+      }
+    ],
+    "checks": [
+      {
+        "name": "test",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "name": "lint",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "issues": {
+      "20": {
+        "number": 20,
+        "title": "Add a clear button to the search box",
+        "state": "open",
+        "labels": [
+          {
+            "name": "enhancement"
+          }
+        ],
+        "body": "Riders want one tap to clear the search box text."
+      }
+    }
+  }
+}
