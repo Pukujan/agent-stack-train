@@ -45,6 +45,9 @@ UNITTEST_FAILED_RE = re.compile(r"^FAILED \((?P<detail>[^)]*)\)", re.MULTILINE)
 UNITTEST_OK_RE = re.compile(r"^OK(?: \((?P<detail>[^)]*)\))?\s*$", re.MULTILINE)
 # The review and picture jobs' own check runs; a receipt never claims them.
 OWN_JOBS = ("pr-review", "pr-visuals")
+# Tokens that must never reach a pull request, even inside a recorded command.
+TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9-]{16,}|"
+                      r"xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[A-Z0-9]{16})\b")
 CI_FAILED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 CI_PASSED = {"success", "neutral", "skipped"}
 
@@ -104,6 +107,16 @@ def head_commit(cwd: Path | None = None) -> str:
         return ""
 
 
+def redact(command: str, cwd: Path | None = None) -> str:
+    """A command as it may appear on a pull request: no home folder, no working folder, no tokens."""
+    text = TOKEN_RE.sub("[redacted]", command)
+    for folder, name in ((Path(cwd or Path.cwd()).resolve(), "."), (Path.home(), "~")):
+        for spelling in {str(folder), str(folder).replace("/private/", "/", 1)}:
+            if len(spelling) > 1:
+                text = text.replace(spelling, name)
+    return text
+
+
 def load(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"schema": SCHEMA, "commit": "", "checks": []}
@@ -121,7 +134,7 @@ def run_check(path: Path, name: str, command: list[str], ci_check: str | None = 
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     entry: dict[str, Any] = {
         "name": name,
-        "command": " ".join(command),
+        "command": redact(" ".join(command), cwd),
         "result": "pass" if proc.returncode == 0 else "fail",
         "exit_code": proc.returncode,
         "seconds": round(time.monotonic() - started, 1),

@@ -23,7 +23,7 @@ from continuity.pr_card import check_pr_card, has_visual, parse_card
 from continuity.pr_check import check_pr_body
 from continuity.pr_issue import claim_findings, plain_steps
 from continuity.pr_review import linked_issues, render_issue_comment, render_pr_comment, run_review
-from continuity.verification_receipt import compare, from_body, parse_counts, render, run_check
+from continuity.verification_receipt import compare, from_body, parse_counts, redact, render, run_check
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pr_review"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
@@ -152,6 +152,11 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn("- broken: FAILED", block)
         self.assertEqual(from_body("Text.\n\n" + block)[0], receipt)
         self.assertEqual(from_body("```verification-receipt\n{not json\n```")[1], "unreadable")
+
+    def test_a_recorded_command_carries_no_private_folder_or_token(self) -> None:
+        home = str(Path.home())
+        command = f"{home}/bin/python -m pytest --token ghp_{'a' * 36} {Path.cwd()}/tests"
+        self.assertEqual(redact(command), "~/bin/python -m pytest --token [redacted] ./tests")
 
     def test_ci_that_has_not_finished_is_said_plainly(self) -> None:
         body = load_case("good-small-fix")["data"]["pr"]["body"]
