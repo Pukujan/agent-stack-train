@@ -1,0 +1,116 @@
+name: PR visuals capture
+
+# The untrusted half of the picture flow (#134). It runs the pull request's
+# own code, so it runs with no secrets and a read-only token, on the
+# `pull_request` event. It runs the adopter's own browser tests, which save
+# screenshots into `output_dir`, and, when the issue the pull request closes
+# has plain steps and the adopter names a `steps_command`, runs those steps and
+# saves `verdict.json` there. It uploads that folder as the `pr-visuals`
+# artifact and publishes nothing.
+#
+# The trusted half, pr-visuals-publish.yml, picks the artifact up when this
+# run finishes. The stack cannot know each app's tests, so the adopter declares
+# the commands. See pcm/docs/PLAIN_PULL_REQUESTS.md.
+
+on:
+  workflow_call:
+    inputs:
+      stack_ref:
+        description: Git ref of Pukujan/agent-stack-train that supplies `continuity pr-steps`.
+        required: true
+        type: string
+      capture_command:
+        description: Shell command that runs the browser tests and saves screenshots into $PR_VISUALS_DIR.
+        required: true
+        type: string
+      setup_command:
+        description: Shell command that installs what the tests need (for example `npm ci && npx playwright install --with-deps chromium`).
+        required: false
+        type: string
+        default: ""
+      steps_command:
+        description: Shell command that runs the steps in $PR_STEPS_FILE and writes $PR_VISUALS_DIR/verdict.json.
+        required: false
+        type: string
+        default: ""
+      output_dir:
+        description: Folder the commands write pictures into.
+        required: false
+        type: string
+        default: pr-visuals
+      runs_on:
+        description: 'Runner for the job, as JSON: "ubuntu-latest" (the default) or a label list.'
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the stack's helpers at the caller-pinned ref
+        uses: actions/checkout@v4
+        with:
+          repository: Pukujan/agent-stack-train
+          ref: ${{ inputs.stack_ref }}
+          path: .stack-src
+          sparse-checkout: pcm/src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read the plain steps from the issue this pull request closes
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          PYTHONPATH=.stack-src/pcm/src python -m continuity pr-steps \
+            --repo "$REPO" --body-file "$RUNNER_TEMP/pr-body.md" --out "$RUNNER_TEMP/plain-steps.md"
+
+      - name: Install what the tests need
+        if: inputs.setup_command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup_command }}
+        run: bash -c "$SETUP_COMMAND"
+
+      - name: Take the screenshots
+        continue-on-error: true
+        env:
+          CAPTURE_COMMAND: ${{ inputs.capture_command }}
+          PR_VISUALS_DIR: ${{ inputs.output_dir }}
+        run: |
+          mkdir -p "$PR_VISUALS_DIR"
+          bash -c "$CAPTURE_COMMAND"
+
+      - name: Run the issue's plain steps
+        if: inputs.steps_command != ''
+        continue-on-error: true
+        env:
+          STEPS_COMMAND: ${{ inputs.steps_command }}
+          PR_VISUALS_DIR: ${{ inputs.output_dir }}
+        run: |
+          if [ -s "$RUNNER_TEMP/plain-steps.md" ]; then
+            PR_STEPS_FILE="$RUNNER_TEMP/plain-steps.md" bash -c "$STEPS_COMMAND"
+          else
+            echo "The issue has no plain steps; nothing to run."
+          fi
+
+      - name: Hand the pictures to the publishing workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-visuals
+          path: ${{ inputs.output_dir }}
+          retention-days: 3
+          if-no-files-found: ignore

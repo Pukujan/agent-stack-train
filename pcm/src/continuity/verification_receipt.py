@@ -43,6 +43,8 @@ COUNT_PATTERNS = {
 UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in", re.MULTILINE)
 UNITTEST_FAILED_RE = re.compile(r"^FAILED \((?P<detail>[^)]*)\)", re.MULTILINE)
 UNITTEST_OK_RE = re.compile(r"^OK(?: \((?P<detail>[^)]*)\))?\s*$", re.MULTILINE)
+# The review and picture jobs' own check runs; a receipt never claims them.
+OWN_JOBS = ("pr-review", "pr-visuals")
 CI_FAILED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 CI_PASSED = {"success", "neutral", "skipped"}
 
@@ -209,7 +211,8 @@ def compare(body: str, head_sha: str, ci_runs: list[dict[str, Any]],
     """Compare the receipt in `body` with CI's runs for `head_sha`: (warnings, what matched)."""
     findings: list[Finding] = []
     matched: list[str] = []
-    runs = [run for run in ci_runs if str(run.get("name", "")) not in ignore]
+    runs = [run for run in ci_runs
+            if str(run.get("name", "")) not in ignore and not str(run.get("name", "")).startswith(OWN_JOBS)]
     receipt, problem = from_body(body)
     card = parse_card(body)
     claim_text = " ".join([card.sentence, card.fields.get("proven", "")]) if card else ""

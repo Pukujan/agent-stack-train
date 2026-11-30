@@ -94,7 +94,7 @@ Reference issues with `Refs #<number>` for progress-only work. Use a native clos
 
 The pull request that finishes a leaf issue says `Closes #<number>`; `Refs` is for partial progress, and an issue whose finishing pull request said `Refs` stays open after the work is done.
 
-`continuity pr-check --body-file <file> --branch <head branch>` checks a description against this shape: it fails one that opens with a heading or an issue reference, lacks a template section (Human outcome, Before and after, Change and scope, What stays unchanged, Verification), still holds the template's prompts, or names no issue. It warns when the branch's issue (the number in a name like `fix/47-pr-shape`) is named only with `Refs`, and when a diagram is wide, has more than 8 nodes, or is not inside `<details>`. It checks structure, not prose quality.
+`continuity pr-check --body-file <file> --branch <head branch>` checks a description against this shape: it fails one that opens with a heading or an issue reference, lacks a template section (Human outcome, Before and after, Change and scope, What stays unchanged, Verification), still holds the template's prompts, or names no issue. It warns when the branch's issue (the number in a name like `fix/47-pr-shape`) is named only with `Refs`, and when a diagram is wide, has more than 8 nodes, or is not inside `<details>`. It checks structure, not prose quality. It also warns, without ever failing, when the plain card at the top is missing or unfilled, when nothing shows the change, or when a screen changes with no screenshot; `continuity pr-review` compares a pull request with its issue and with CI's results. See [Plain pull requests](PLAIN_PULL_REQUESTS.md).
 
 ## Exemplar
 

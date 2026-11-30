@@ -16,6 +16,7 @@ from typing import Any
 
 from . import pr_assets, pr_review, verification_receipt
 from .pr_card import check_pr_card
+from .pr_issue import plain_steps
 
 
 def add_card_arguments(parser: argparse.ArgumentParser) -> None:
@@ -82,6 +83,15 @@ def add_parsers(sub: Any) -> None:
     p_comment.add_argument("--folder", required=True)
     p_comment.add_argument("--head-sha", required=True)
     p_comment.add_argument("--steps-out", help="write the step verdict, with picture links, for pr-review")
+    p_post = assets_sub.add_parser("post", help="post or update the pictures comment on a pull request")
+    p_post.add_argument("--repo", required=True)
+    p_post.add_argument("--pr", type=int, required=True)
+    p_post.add_argument("--comment-file", required=True)
+
+    p_steps = sub.add_parser("pr-steps", help="write the plain steps of the issue a pull request closes")
+    p_steps.add_argument("--repo", required=True)
+    p_steps.add_argument("--body-file", required=True, help="the pull request's description")
+    p_steps.add_argument("--out", required=True)
 
 
 def dispatch(args: argparse.Namespace) -> int | None:
@@ -91,7 +101,28 @@ def dispatch(args: argparse.Namespace) -> int | None:
         return _receipt(args)
     if args.command == "pr-assets":
         return _assets(args)
+    if args.command == "pr-steps":
+        return _steps(args)
     return None
+
+
+def _steps(args: argparse.Namespace) -> int:
+    """The steps a test run should try, read from the issue; none is not an error."""
+    body = Path(args.body_file).read_text(encoding="utf-8")
+    closing, _ = pr_review.linked_issues(body, args.repo)
+    for number in closing[: pr_review.MAX_ISSUES]:
+        try:
+            issue = json.loads(pr_review._gh([f"repos/{args.repo}/issues/{number}"]))
+        except (RuntimeError, ValueError) as exc:
+            print(f"WARNING: could not read issue #{number}: {exc}")
+            continue
+        steps = plain_steps(str(issue.get("body") or ""))
+        if steps:
+            Path(args.out).write_text("".join(f"{i}. {s}\n" for i, s in enumerate(steps, 1)), encoding="utf-8")
+            print(f"STEPS: {len(steps)} from issue #{number}")
+            return 0
+    print("STEPS: none")
+    return 0
 
 
 def _review(args: argparse.Namespace) -> int:
@@ -159,6 +190,14 @@ def _assets(args: argparse.Namespace) -> int:
         }
         Path(args.out).write_text(json.dumps(staged, indent=2) + "\n", encoding="utf-8")
         print(f"STAGED: {len(capture.images)} picture(s); {len(capture.rejected)} file(s) left out")
+        return 0
+    if args.assets_command == "post":
+        try:
+            body = Path(args.comment_file).read_text(encoding="utf-8")
+            done = pr_review.upsert(args.repo, args.pr, body, pr_assets.VISUALS_MARKER)
+            print(f"COMMENT pull request #{args.pr}: {done}")
+        except RuntimeError as exc:
+            print(f"WARNING: the pictures comment could not be posted: {exc}")
         return 0
     staged = json.loads(Path(args.stage).read_text(encoding="utf-8"))
     capture = pr_assets.Capture(

@@ -1,0 +1,29 @@
+name: Plain pull-request review (this repository)
+
+# This repository's caller for the reusable review (#134). It runs when a pull
+# request opens or changes, and again when CI finishes so the receipt is
+# compared with finished results. `pull_request_target` runs the workflow from
+# the default branch and the review never checks out the pull request's code,
+# so forks' pull requests get comments without running their code with a
+# token that can write. Warnings only; this is not part of `gates`.
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  checks: read
+
+jobs:
+  pr-review:
+    uses: ./.github/workflows/pr-review.yml
+    with:
+      stack_ref: ${{ github.event.repository.default_branch }}
+      ignore_checks: |
+        gates

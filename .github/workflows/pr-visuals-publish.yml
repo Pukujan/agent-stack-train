@@ -1,0 +1,120 @@
+name: PR visuals publish
+
+# The trusted half of the picture flow (#134). A caller runs it on
+# `workflow_run` when its capture workflow finishes. It never runs the pull
+# request's code: it downloads the capture run's `pr-visuals` artifact, keeps
+# only real pictures, commits them to the repository's own `pr-assets/<number>`
+# branch, and posts one comment that links them by commit-pinned addresses.
+# Contributors need no storage of their own, and GitHub's drag-and-drop
+# uploads (public links, even in private repositories) are never used.
+#
+# Pull requests from forks are left alone unless `publish_forks` is true. Turn
+# it on only after creating the `fork_environment` environment with required
+# reviewers: each fork's pictures then wait for a maintainer to approve the run.
+#
+# `storage` is the hook for a private-repository store; only `branch` exists.
+
+on:
+  workflow_call:
+    inputs:
+      stack_ref:
+        description: Git ref of Pukujan/agent-stack-train that supplies the publishing helpers.
+        required: true
+        type: string
+      storage:
+        description: Where pictures go. `branch` (built) or `octo-files` (not built yet).
+        required: false
+        type: string
+        default: branch
+      publish_forks:
+        description: Publish pictures from forks' pull requests, after approval in `fork_environment`.
+        required: false
+        type: boolean
+        default: false
+      fork_environment:
+        description: Environment with required reviewers that gates forks' pictures.
+        required: false
+        type: string
+        default: pr-assets-fork
+      runs_on:
+        description: 'Runner for the job, as JSON: "ubuntu-latest" (the default) or a label list.'
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    concurrency:
+      group: pr-visuals-${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Check out the stack's helpers at the caller-pinned ref
+        uses: actions/checkout@v4
+        with:
+          repository: Pukujan/agent-stack-train
+          ref: ${{ inputs.stack_ref }}
+          path: .stack-src
+          sparse-checkout: |
+            pcm/src
+            scripts/pr_assets_publish.sh
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Publish the pictures and post the comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          STACK: ${{ github.workspace }}/.stack-src
+          STORAGE: ${{ inputs.storage }}
+        run: bash .stack-src/scripts/pr_assets_publish.sh
+
+  publish-fork:
+    if: >-
+      inputs.publish_forks &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    environment: ${{ inputs.fork_environment }}
+    concurrency:
+      group: pr-visuals-${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Check out the stack's helpers at the caller-pinned ref
+        uses: actions/checkout@v4
+        with:
+          repository: Pukujan/agent-stack-train
+          ref: ${{ inputs.stack_ref }}
+          path: .stack-src
+          sparse-checkout: |
+            pcm/src
+            scripts/pr_assets_publish.sh
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Publish the approved pictures and post the comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          STACK: ${{ github.workspace }}/.stack-src
+          STORAGE: ${{ inputs.storage }}
+        run: bash .stack-src/scripts/pr_assets_publish.sh

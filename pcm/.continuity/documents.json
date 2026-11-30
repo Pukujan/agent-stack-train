@@ -148,7 +148,7 @@
         "continuity-records-policy"
       ],
       "reviewed_commit": "uncommitted",
-      "reviewed_sha256": "7f3a0315a2bcfdd04ecac004bae277ce3b2a39efc1778d441666d2eadbd52f5b",
+      "reviewed_sha256": "4641c061608997c7dbe90fdf7acea783390c57edf9009f9b142d7d65c58d19f0",
       "summary": "PCM's prose rules for issue logs, updates and PRs; the canonical issue-log shape defers to OIO's ontology and form.",
       "tasks": [],
       "title": "Issue log format"
@@ -629,6 +629,25 @@
         "PCM-0065"
       ],
       "title": "PCM-0065 \u2014 Hidden-arm holdout isolation gates (leaf #191)"
+    },
+    {
+      "id": "plain-pull-requests",
+      "keywords": [
+        "PR",
+        "card",
+        "receipt",
+        "review",
+        "screenshot"
+      ],
+      "path": "docs/PLAIN_PULL_REQUESTS.md",
+      "related": [
+        "issue-log-format"
+      ],
+      "reviewed_commit": "uncommitted",
+      "reviewed_sha256": "3883fcb27b5b91adbd41a792a95cccd77dcf45f3423c5b1b44028b33f683c174",
+      "summary": "The plain card, a picture sized to the change, pr-assets picture storage, the PR-versus-issue review and the verification receipt; warnings only; what an adopter configures.",
+      "tasks": [],
+      "title": "Plain pull requests"
     },
     {
       "id": "testing-policy",

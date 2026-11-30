@@ -1,0 +1,80 @@
+name: Plain pull-request review
+
+# Reusable review (#134). It reads a pull request, its changed files, the issue
+# it closes and CI's own results for the head commit, and writes one plain
+# comment on the pull request and one per commit on the issue. Warnings only:
+# the job never fails because of what it finds, so it can never block a merge.
+#
+# It never checks out or runs the pull request's code. It checks out the stack
+# at `stack_ref` and reads the pull request through the GitHub API, so it is
+# safe under `pull_request_target`, where forks' pull requests get a token
+# that can comment. Everything a contributor wrote is read as data.
+#
+# A caller runs it on `pull_request_target` (opened, edited, synchronize,
+# reopened) and again on `workflow_run` when its CI finishes, so the receipt is
+# compared with finished results. See pcm/docs/PLAIN_PULL_REQUESTS.md.
+
+on:
+  workflow_call:
+    inputs:
+      stack_ref:
+        description: Git ref of Pukujan/agent-stack-train that supplies the `continuity` review.
+        required: true
+        type: string
+      runs_on:
+        description: 'Runner for the job, as JSON: "ubuntu-latest" (the default) or a label list.'
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
+      ignore_checks:
+        description: CI check names to leave out of the receipt comparison, one per line.
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  checks: read
+
+jobs:
+  review:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    # A run started by CI finishing reviews only pull requests; a push to the
+    # default branch has none.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request'
+    concurrency:
+      group: pr-review-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
+      cancel-in-progress: true
+    steps:
+      - name: Check out the stack's review at the caller-pinned ref
+        uses: actions/checkout@v4
+        with:
+          repository: Pukujan/agent-stack-train
+          ref: ${{ inputs.stack_ref }}
+          path: .stack-src
+          sparse-checkout: pcm/src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Review the pull request and post the plain comments
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          IGNORE_CHECKS: ${{ inputs.ignore_checks }}
+        run: |
+          ignore=()
+          while IFS= read -r name; do
+            [ -n "$name" ] && ignore+=(--ignore-check "$name")
+          done <<< "$IGNORE_CHECKS"
+          if [ -n "$PR_NUMBER" ]; then target=(--pr "$PR_NUMBER"); else target=(--sha "$HEAD_SHA"); fi
+          PYTHONPATH=.stack-src/pcm/src python -m continuity pr-review \
+            --repo "$REPO" "${target[@]}" --post "${ignore[@]}" --out "$RUNNER_TEMP/review.md"
+          if [ -f "$RUNNER_TEMP/review.md" ]; then cat "$RUNNER_TEMP/review.md" >> "$GITHUB_STEP_SUMMARY"; fi

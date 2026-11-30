@@ -67,8 +67,9 @@ def validate_capture(folder: Path) -> Capture:
     capture = Capture()
     total = 0
     used: set[str] = set()
+    root = folder.resolve()
     for path in sorted(folder.rglob("*")):
-        if path.is_symlink():
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
             capture.rejected.append(f"{path.name}: a link, not a file")
             continue
         if not path.is_file() or path.name == "verdict.json":
