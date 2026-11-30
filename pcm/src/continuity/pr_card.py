@@ -341,7 +341,7 @@ def _writer_findings(card: Card) -> list[Finding]:
             Finding(
                 "card-model-missing",
                 "The card says an agent wrote this but not which model. Name the model and the tool, as in "
-                "“an agent for @owner: Claude Opus in Claude Code”.",
+                "`an agent for <login>: Claude Opus in Claude Code`.",
             )
         ]
     if not AGENT_RE.search(value) and not PERSON_RE.search(value):

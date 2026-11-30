@@ -57,6 +57,9 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("is a bug report, but this pull request presents itself as a new feature", comment)
         self.assertIn("does not touch that file", comment)
         self.assertIn("no test file changed", comment)
+        # Nothing outside a code span mentions anyone: a stray @login would notify that person.
+        import re
+        self.assertEqual(re.findall(r"(?<![`\w])@\w", re.sub(r"`[^`]*`", "", comment)), [])
         # Internal codes stay folded away for the author's agent.
         body_before_details = comment.split("<details>")[0]
         self.assertNotIn("kind-mismatch", body_before_details)
