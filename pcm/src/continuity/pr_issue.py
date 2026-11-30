@@ -219,12 +219,14 @@ def claim_findings(body: str, files: list[str], patch: str) -> tuple[list[Findin
                 ))
         elif patch and IDENT_RE.match(token) and len(token) >= 4 and ("_" in token or CAMEL_RE.search(token)
                                                                         or token.endswith("()")):
+            # The patch holds only the changed hunks: their headers name the enclosing function and their
+            # context lines sit next to a change, so a name anywhere in it was changed or edited around.
             name = token.removesuffix("()").rsplit(".", 1)[-1]
-            changed = "\n".join(line for line in patch.split("\n") if line[:1] in {"+", "-"})
-            if name not in changed:
+            if name not in patch:
                 findings.append(Finding(
                     "claim-name-missing",
-                    f"The description mentions {safe(token)}, but no changed line contains that name.",
+                    f"The description mentions {safe(token)}, but nothing near the changed lines contains that "
+                    "name.",
                 ))
     if TEST_CLAIM_RE.search(claims) and files:
         if any(TEST_PATH_RE.search(path) for path in files):

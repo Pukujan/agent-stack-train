@@ -21,7 +21,7 @@ from continuity.cli import github_pr_template, main
 from continuity.pr_assets import Capture, asset_url, render_visuals_comment, validate_capture
 from continuity.pr_card import check_pr_card, has_visual, parse_card
 from continuity.pr_check import check_pr_body
-from continuity.pr_issue import plain_steps
+from continuity.pr_issue import claim_findings, plain_steps
 from continuity.pr_review import linked_issues, render_issue_comment, render_pr_comment, run_review
 from continuity.verification_receipt import compare, from_body, parse_counts, render, run_check
 
@@ -206,6 +206,16 @@ class PictureTests(unittest.TestCase):
         self.assertIn("/blob/" + "a" * 40 + "/3f2a9c1d7e5b/after-search.png?raw=true", comment)
         self.assertIn("| 1. `Open the map` | worked |", comment)
         self.assertNotIn("user-attachments", comment)
+
+
+class ClaimTests(unittest.TestCase):
+    def test_a_function_changed_inside_its_body_counts_as_changed(self) -> None:
+        # Seen on agent-stack-train#132: the name sat only in the hunk header and context lines.
+        body = load_case("good-small-fix")["data"]["pr"]["body"].replace("`normalizeQuery`", "`session_paths`")
+        patch = "@@ -799,13 +871,19 @@ def session_paths(event, cwd):\n     dirs = []\n-    return a\n+    return b"
+        files = ["src/search/normalize.ts", "src/search/normalize.test.ts"]
+        self.assertNotIn("claim-name-missing", [f.code for f in claim_findings(body, files, patch)[0]])
+        self.assertIn("claim-name-missing", [f.code for f in claim_findings(body, files, "+    return b")[0]])
 
 
 class StepsTests(unittest.TestCase):
