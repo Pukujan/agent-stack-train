@@ -1,4 +1,14 @@
-<!-- Start with one problem sentence a newcomer can follow: what was wrong, and what it cost. Keep it above every heading; `continuity pr-check` fails a description that opens with a heading or an issue reference. -->
+<!-- The plain card. Above the table, write one or two sentences a person who never reads code can follow: what was wrong for them, and what is different now. Keep the sentence above every heading; `continuity pr-check` fails a description that opens with a heading, a table or an issue reference. The card's rows are checked too, as warnings only. -->
+
+| | |
+| --- | --- |
+| **Opened by** | your GitHub login, then owner, collaborator or community |
+| **Written by** | a person, or an agent for a person: name the model and the tool |
+| **Proven** | what you ran or looked at and saw work |
+| **Assumed** | what you believe but did not check |
+| **Not done** | what this leaves for later, or nothing |
+| **Feedback wanted** | the one kind of feedback you want |
+| **Answers** | Closes #N or Refs #N |
 
 <!-- When a GitHub issue reference appears in a pull-request description or commit message, use a supported issue-closing keyword only when merging should complete that issue. GitHub treats `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, and `resolved` followed by an issue reference as a close directive; negation does not cancel it. For progress-only work, link with `Refs #<number>` or the GitHub sidebar. After each merge, verify the live issue state before changing task status. See [GitHub's issue-linking rules](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue). The pull request that finishes a leaf issue says `Closes #<number>`; `Refs #<number>` is for partial progress. -->
 
@@ -9,6 +19,14 @@ What changed for the person or project?
 ## Before and after
 
 **Before:** what happened, step by step. **After:** what happens now.
+
+<!-- Show the change; its size decides how much, never whether. `continuity pr-check` warns when nothing here shows it.
+- Tiny fix: a cropped before-and-after screenshot, the old and new text in a ```diff block, or a small table: what you do | before | now.
+- A screen changes: real screenshots from the running app, before and now. The pr-assets workflow can take and post them.
+- A new flow: screenshots or a short recording, plus a mermaid diagram of the steps.
+- Data handling: a mermaid diagram of where the data goes, plus a table from a test run.
+- Numbers: a before-and-after table or a chart.
+Mermaid and tables need no storage. Never drag a file into a private repository's pull request: GitHub gives it a link anyone can open. -->
 
 When the flow has 4 or more steps or 2 or more branches, add a mermaid diagram inside `<details>` next to this text: `graph TD`, at most 8 nodes, labels of 6 words or fewer.
 
@@ -24,6 +42,11 @@ Name the behavior, files, or ownership that stay unchanged, so reviewers can see
 
 List focused commands and observed results. Link the CI run; do not paste full logs.
 
+<!-- Let your tools write the receipt: `continuity verify-receipt run --name "unit tests" --ci-check "<CI check name>" -- <command>` for each check, then paste `continuity verify-receipt render`. CI compares it with its own results for the same commit. -->
+
+<details>
+<summary>Stack bookkeeping</summary>
+
 ## Evidence and provenance (when relevant)
 
 - Task ID and leaf owning issue, parent ancestry and dependencies (or explicitly none):
@@ -31,12 +54,7 @@ List focused commands and observed results. Link the CI run; do not paste full l
 - Direct citations or reproducible artifact:
 - What remains unknown:
 
-<details>
-<summary>Reproduction details or extended technical notes (only when useful)</summary>
-
-Add exact commands, configuration, inputs, results, and limitations here when they are needed to verify the claim.
-
-</details>
+Reproduction details or extended technical notes (only when useful): add exact commands, configuration, inputs, results, and limitations here when they are needed to verify the claim.
 
 ## Continuity closeout
 
@@ -47,6 +65,8 @@ Add exact commands, configuration, inputs, results, and limitations here when th
 - One next action or explicit completion:
 
 This template records context; it does not automatically synchronize this pull request with issues or checkpoints.
+
+</details>
 
 <!-- pcm:github-progression:start -->
 ## GitHub-owned progression
