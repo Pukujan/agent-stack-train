@@ -58,9 +58,9 @@ Exposing dozens of granular MCP tools reintroduces startup token bloat. The host
 
 | Slice | Scope | How it is verified |
 | --- | --- | --- |
-| **1. Startup-budget auditor (this increment)** | [`scripts/audit_startup_budget.py`](../scripts/audit_startup_budget.py) measures `CURRENT.md`, `AGENTS.md` + `CLAUDE.md`, and `tasks/` bloat across local checkouts and `adopters.json` | Offline unit tests in CI + live adopter readout |
-| **2. Thin local CLI packaging** | Package `cache_gc`, `verify-receipt`, and `pr-check` as one per-machine installable CLI (`continuity` + `cache_gc`) | Unit tests + `HLD-E` clean-sweep holdout |
-| **3. Hosted 6-tool MCP pilot** | Deploy the 6-tool service beside Octo and pilot on one adopter (`octo-database` or `nyc-map-agent`) | Live Octo integration + `HLD-B` / `HLD-C` blind holdouts + Phoenix token comparison |
+| **1. Startup-budget auditor** | [`scripts/audit_startup_budget.py`](../scripts/audit_startup_budget.py) measures `CURRENT.md`, `AGENTS.md` + `CLAUDE.md`, and `tasks/` bloat across local checkouts and `adopters.json` | Offline unit tests in CI + live adopter readout |
+| **2. Thin local CLI packaging** | Root [`pyproject.toml`](../pyproject.toml) + [`stack_service/cli.py`](../stack_service/cli.py) exposes `agent-stack` (`status`, `sweep`, `finish`, `budget`, `receipt`, `pr-check`, `validate-octo`, `mcp`) | Offline unit tests in [`scripts/test_stack_service.py`](../scripts/test_stack_service.py) + `HLD-E` clean-sweep holdout |
+| **3. Hosted 6-tool MCP service** | [`stack_service/mcp_tools.py`](../stack_service/mcp_tools.py), [`stack_service/mcp_server.py`](../stack_service/mcp_server.py), and [`deploy/`](../deploy/compose.yml) (stdio + Bearer-authenticated HTTP) ready for Komodo deployment beside Octo | Offline unit + HTTP transport tests + live Octo integration + `HLD-B` / `HLD-C` blind holdouts |
 | **4. Shrink adopter footprints** | Replace ~15 copied files per adopter with the ~15-line stub while keeping central GitHub gates active | Startup token audit drops below 1,500 tokens per session across all adopters |
 
 All slices are governed by [`VALIDATION.md`](../VALIDATION.md) (fast CI checks, metamorphic transforms, live Octo verification, and the sealed scenarios in `pukujan-lab-2/agent-stack-holdouts`).

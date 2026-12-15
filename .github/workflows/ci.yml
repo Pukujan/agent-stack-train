@@ -52,6 +52,9 @@ jobs:
       - name: The startup-budget auditor tests pass
         run: python scripts/test_audit_startup_budget.py
 
+      - name: The thin CLI and 6-tool MCP service tests pass
+        run: python scripts/test_stack_service.py
+
       - name: The root pull-request template is PCM's
         run: python scripts/test_pr_template.py
 
