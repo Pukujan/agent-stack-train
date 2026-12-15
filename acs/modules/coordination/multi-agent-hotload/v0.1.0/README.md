@@ -137,6 +137,7 @@ python acs/modules/coordination/multi-agent-hotload/v0.1.0/scripts/hotload_check
 | `scripts/watchdog_check.py` | Agent-less watchdog skeleton (delegates vacancy + lease check to `seat_protocol.py`) |
 | `scripts/board.py` | Task board: add, claim, release and list tasks in one locked `.coord/board.json`; claims are exclusive and forcing is recorded |
 | `scripts/dev_root_check.py` | Flag (and optionally clean up) anything in the dev root that is not a single main checkout |
+| `scripts/cache_gc.py` | Remove a finished task's cache worktree and scratch folder (`finish`), inspect size/warnings (`status`), or sweep idle entries (`gc`, dry run unless `--yes`), keeping anything with unsaved git work or a running process |
 | `workflow-stubs/watchdog.yml` | GH Action stub (copy into consuming repos) |
 | `formal/install.tla` | Model-checked state machine (safety + idempotence + fail-closed) |
 | `formal/seat.tla` | Model-checked seat protocol (one boss lease, FIFO queue, append-only history, watchdog never appoints) |
