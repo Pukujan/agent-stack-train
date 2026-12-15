@@ -46,6 +46,9 @@ jobs:
           python scripts/test_stale_decision.py
           python scripts/test_stale_decision_real.py
 
+      - name: The Octo and blind-agent validation harness tests pass
+        run: python scripts/test_octo_validation.py
+
       - name: The root pull-request template is PCM's
         run: python scripts/test_pr_template.py
 
