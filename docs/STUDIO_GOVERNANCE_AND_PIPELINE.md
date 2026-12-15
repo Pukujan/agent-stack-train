@@ -13,8 +13,8 @@ flowchart TD
     A["1. Retrieve from Octo - Logs, Evals and Ledger Data"]
     B["2. Humans plus AI Agents - Optional Studio Kit, Command Center or Server Mgmt"]
     C["3. ACS plus Octo Ledger Update - Visual Review, Receipts and Decisions"]
-    D["4. GitHub Updated - Checks Pass, Approved Merge and Clean Laptop"]
-    E["5. Server Management Pushes to Live App - Owner Only"]
+    D["4. GitHub Updated - App Code, Data Models, Checks and Clean Laptop"]
+    E["5. Server Management to Komodo - Host App on Test Servers or Main"]
     F["6. Live App Streams Real Data to Octo - Isolated App Workspace"]
 
     A -->|"Human Pulls and Files OIO"| B
@@ -33,8 +33,8 @@ flowchart TD
    - **Command Center** *(optional)* — if the work includes public storytelling, event recaps, marketing, consent-gated profiles, or publishing to public sites (`octo-site`, `nyc-map-site`, `design-bakery`, `owlswift`).
    - **Server Management** *(optional, **owner-only**)* — if the work touches cloud compute, Komodo deployments, Terraform provider policies, or host monitoring.
 3. **ACS + Octo Ledger Update:** ACS Stack Train (`acs/`, `pcm/`, `cgm/`, `oio/`, and `stack_service/`) shapes the GitHub proposal with a plain summary card, tool-written check receipts, visual proof comments, and linked issues, while updating Octo's isolated `dev_memory` / `dev_decisions` ledger so future sessions retrieve current decisions by meaning.
-4. **GitHub Updated:** Nobody pushes directly to protected `main`. GitHub runs automated checks and waits for approval (owner or trusted collaborator per repository policy). Once merged, OIO closes completed issues, rolls up parent goals, and the thin local ACS helper safely wipes temporary local scratch and worktree folders *only after* GitHub confirms the work is safely saved.
-5. **Server Management Pushes to Live App (Owner-Only):** Only the owner (via private network and personal admin keys, through Komodo and Terraform) deploys approved releases to live apps; Command Center serves approved published stories to standalone public sites without handing them admin credentials.
+4. **GitHub App Code & Data Models Updated:** Nobody pushes directly to protected `main`. App code and versioned database schemas/data models move through automated checks and wait for approval (owner or trusted collaborator per repository policy). Once merged, OIO closes completed issues, rolls up parent goals, and the thin local ACS helper safely wipes temporary local scratch and worktree folders *only after* GitHub confirms the work is safely saved.
+5. **Server Management Pushes to Komodo (Test Servers or Main — Owner-Only):** Only the owner (via private network and personal admin keys, through Komodo and Terraform) deploys approved releases onto either test/staging servers or main production; Command Center serves approved published stories to standalone public sites without handing them admin credentials.
 6. **Live App Streams Real Data Back to Octo:** Running products (`nyc-map-agent`, `study-os-app`, `first-home-nyc`, `design-bakery`, `command-center`, and future ventures) store live customer and app data, files, search, analytics, traces, and feedback in their own isolated Octo app workspaces—quietly feeding the next human-pulled cycle.
 
 ---
