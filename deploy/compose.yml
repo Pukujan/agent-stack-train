@@ -4,12 +4,13 @@
 
 services:
   agent-stack-mcp:
+    container_name: agent-stack-mcp
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8765:8765"
+      - "${AGENT_STACK_BIND_HOST:-127.0.0.1}:8765:8765"
     environment:
       AGENT_STACK_MCP_TOKEN: ${AGENT_STACK_MCP_TOKEN}
       OCTO_URL: ${OCTO_URL:-https://octodb.design-bakery.com/api}
