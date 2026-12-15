@@ -49,6 +49,9 @@ jobs:
       - name: The Octo and blind-agent validation harness tests pass
         run: python scripts/test_octo_validation.py
 
+      - name: The startup-budget auditor tests pass
+        run: python scripts/test_audit_startup_budget.py
+
       - name: The root pull-request template is PCM's
         run: python scripts/test_pr_template.py
 
