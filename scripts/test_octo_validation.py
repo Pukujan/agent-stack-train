@@ -108,6 +108,21 @@ class TestOctoValidation(unittest.TestCase):
             self.assertEqual(base, "https://example.test/api")
             self.assertEqual(key, secret)
 
+            # Repo-local .env is picked up automatically when env_file is None.
+            orig_repo_env = vol.REPO_ENV_FILE
+            orig_default_env = vol.DEFAULT_ENV_FILE
+            try:
+                repo_env = Path(tmp) / "repo.env"
+                repo_env.write_text(f"OCTO_SANDBOX_WS_KEY={secret}_local\n", encoding="utf-8")
+                vol.REPO_ENV_FILE = repo_env
+                vol.DEFAULT_ENV_FILE = Path(tmp) / "missing.env"
+                base2, key2 = vol.load_env_config(None)
+                self.assertEqual(base2, vol.DEFAULT_BASE)
+                self.assertEqual(key2, f"{secret}_local")
+            finally:
+                vol.REPO_ENV_FILE = orig_repo_env
+                vol.DEFAULT_ENV_FILE = orig_default_env
+
     def test_valid_png_magic_bytes(self):
         self.assertTrue(vol.VALID_PNG_1X1.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertTrue(vol.VALID_PNG_1X1.endswith(b"IEND\xaeB`\x82"))

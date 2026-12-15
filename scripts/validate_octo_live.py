@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 DEFAULT_BASE = "https://octodb.design-bakery.com/api"
+REPO_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEFAULT_ENV_FILE = Path.home() / ".config" / "agent-stack" / "octo-sandbox.env"
 KEY_ENV_NAMES = ("OCTO_SANDBOX_WS_KEY", "OCTO_STACK_WS_KEY", "OCTO_WS_KEY")
 
@@ -57,9 +58,14 @@ def redact(text: str, secret: str) -> str:
 
 
 def load_env_config(env_file: Path | None = None) -> tuple[str, str]:
-    """Load (base_url, workspace_key) from env vars or an external env file."""
+    """Load (base_url, workspace_key) from env vars, repo ``.env``, or external env file."""
     file_vars: dict[str, str] = {}
-    candidate = env_file if env_file is not None else DEFAULT_ENV_FILE
+    if env_file is not None:
+        candidate = env_file
+    elif REPO_ENV_FILE.is_file():
+        candidate = REPO_ENV_FILE
+    else:
+        candidate = DEFAULT_ENV_FILE
     if candidate.is_file():
         for raw_line in candidate.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
