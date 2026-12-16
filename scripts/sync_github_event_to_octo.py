@@ -38,6 +38,7 @@ def _load_validate_octo() -> Any:
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load {script}")
     module = module_from_spec(spec)
+    sys.modules["validate_octo_live"] = module
     spec.loader.exec_module(module)
     return module
 

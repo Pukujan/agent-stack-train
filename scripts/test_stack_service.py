@@ -680,6 +680,8 @@ class StackServiceTests(unittest.TestCase):
         self.assertEqual(edge_types, {"AFFECTS", "SUPERSEDES"})
 
         fake_octo = _FakeOctoClient()
+        mod = sync_github_event_to_octo._load_validate_octo()
+        self.assertTrue(hasattr(mod, "OctoClient"))
         synced = sync_github_event_to_octo.sync_event("pull_request", merged_payload, octo_client=fake_octo)
         self.assertTrue(synced["synced"])
         self.assertEqual(synced["edges"], 3)
