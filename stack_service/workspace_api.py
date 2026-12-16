@@ -1,14 +1,21 @@
 """HTTP REST route dispatcher for the ACS multitenant workspace and key broker.
 
 Pure Python 3.11+ stdlib. Mounted under ``/api/workspace/*`` by ``mcp_server.py``.
-Every response and error passes through ``scrub_secret_variants`` so upstream
-secrets never reach browser or agent clients.
+Supports both Bearer tokens and HttpOnly browser session cookies, plus GitHub
+OAuth login/callback flows. Every response and error passes through
+``scrub_secret_variants`` so upstream secrets never reach browser or agent clients.
 """
 
 from __future__ import annotations
 
+import hmac
+import http.cookies
 import json
+import os
+import secrets
+import urllib.error
 import urllib.parse
+import urllib.request
 from typing import Any, Callable
 
 from .key_broker import KeyBroker, scrub_secret_variants
@@ -28,6 +35,35 @@ def _bearer(headers: Any) -> str:
     return raw[len("Bearer ") :].strip()
 
 
+def _cookie_value(headers: Any, name: str) -> str:
+    raw_cookie = (headers.get("Cookie") or "").strip() if headers else ""
+    if not raw_cookie:
+        return ""
+    jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+    try:
+        jar.load(raw_cookie)
+    except http.cookies.CookieError:
+        return ""
+    morsel = jar.get(name)
+    return morsel.value.strip() if morsel is not None and morsel.value else ""
+
+
+def _session_credential(headers: Any) -> str:
+    return _bearer(headers) or _cookie_value(headers, "acs_session")
+
+
+def _is_https(headers: Any) -> bool:
+    proto = (headers.get("X-Forwarded-Proto") or "").strip().lower() if headers else ""
+    return proto == "https"
+
+
+def _cookie_header(headers: Any, name: str, value: str, *, path: str = "/", max_age: int = 86400) -> str:
+    parts = [f"{name}={value}", f"Path={path}", "HttpOnly", "SameSite=Lax", f"Max-Age={max_age}"]
+    if _is_https(headers):
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
 def _parse_json_body(raw_body: bytes | str | None) -> dict[str, Any]:
     if raw_body is None or raw_body == b"" or raw_body == "":
         return {}
@@ -44,13 +80,59 @@ def _parse_json_body(raw_body: bytes | str | None) -> dict[str, Any]:
 
 
 def _require_session(headers: Any, store: WorkspaceStore) -> tuple[str, dict[str, Any]]:
-    token = _bearer(headers)
+    token = _session_credential(headers)
     if not token:
-        raise AuthenticationError("Missing bearer session token")
+        raise AuthenticationError("Missing session credential")
     return token, store.resolve_session(token)
 
 
-def handle_workspace_http(
+def _default_github_oauth_exchange(
+    code: str,
+    client_id: str,
+    client_secret: str,
+) -> tuple[str, str | None] | None:
+    """Exchange a GitHub OAuth code for `(github_login, email)`."""
+    token_req = urllib.request.Request(
+        "https://github.com/login/oauth/access_token",
+        data=urllib.parse.urlencode(
+            {"client_id": client_id, "client_secret": client_secret, "code": code}
+        ).encode("utf-8"),
+        headers={"Accept": "application/json", "User-Agent": "agent-stack-workspace"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(token_req, timeout=10) as resp:
+            tok_data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.HTTPError, urllib.error.URLError, ValueError, OSError):
+        return None
+
+    access_token = str((tok_data or {}).get("access_token") or "").strip()
+    if not access_token:
+        return None
+
+    user_req = urllib.request.Request(
+        "https://api.github.com/user",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "agent-stack-workspace",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(user_req, timeout=10) as resp:
+            user_data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.HTTPError, urllib.error.URLError, ValueError, OSError):
+        return None
+
+    login = str((user_data or {}).get("login") or "").strip()
+    email = user_data.get("email") if isinstance(user_data, dict) else None
+    if not login:
+        return None
+    return login, str(email).strip() if isinstance(email, str) and email.strip() else None
+
+
+def handle_workspace_http_with_headers(
     method: str,
     raw_path: str,
     headers: Any,
@@ -60,17 +142,32 @@ def handle_workspace_http(
     broker: KeyBroker,
     github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
     github_inviter: Callable[[str, str], bool] | None = None,
-) -> tuple[int, Any]:
-    """Dispatch one `/api/workspace/*` HTTP request and return `(status_code, json_payload)`."""
+    github_oauth_config: tuple[str, str] | None = None,
+    github_oauth_exchanger: Callable[[str], tuple[str, str | None] | None] | None = None,
+) -> tuple[int, Any, list[tuple[str, str]]]:
+    """Dispatch `/api/workspace/*` and return `(status_code, body, extra_headers)`."""
     split = urllib.parse.urlsplit(raw_path)
     path = urllib.parse.unquote(split.path)
     query = urllib.parse.parse_qs(split.query)
     upper_method = method.upper()
     upstream_secrets = broker.all_upstream_secrets()
 
-    def _finish(status: int, body: Any, *, mask_acs_tokens: bool = True) -> tuple[int, Any]:
+    if github_oauth_config is not None:
+        oauth_client_id, oauth_client_secret = github_oauth_config
+    else:
+        oauth_client_id = (os.environ.get("ACS_GITHUB_CLIENT_ID") or "").strip()
+        oauth_client_secret = (os.environ.get("ACS_GITHUB_CLIENT_SECRET") or "").strip()
+    oauth_configured = bool(oauth_client_id and oauth_client_secret)
+
+    def _finish(
+        status: int,
+        body: Any,
+        *,
+        mask_acs_tokens: bool = True,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> tuple[int, Any, list[tuple[str, str]]]:
         cleaned = scrub_secret_variants(body, upstream_secrets, mask_acs_tokens=mask_acs_tokens)
-        return status, cleaned
+        return status, cleaned, extra_headers or []
 
     try:
         if not path.startswith("/api/workspace"):
@@ -79,7 +176,86 @@ def handle_workspace_http(
         rel = path[len("/api/workspace") :] or "/"
         parts = [seg for seg in rel.split("/") if seg]
 
-        # 1. Auth endpoints
+        # 1. Auth & browser GitHub OAuth endpoints
+        if upper_method == "GET" and parts == ["auth", "status"]:
+            cred = _session_credential(headers)
+            if cred:
+                try:
+                    sess = store.resolve_session(cred)
+                    return _finish(
+                        200,
+                        {
+                            "authenticated": True,
+                            "oauth_configured": oauth_configured,
+                            "user": {"handle": sess["handle"], "email": sess["email"]},
+                            "default_org_id": sess["default_org_id"],
+                            "orgs": sess["orgs"],
+                            "connected_apps": store.list_connected_apps(sess["handle"]),
+                        },
+                    )
+                except WorkspaceError:
+                    pass
+            return _finish(200, {"authenticated": False, "oauth_configured": oauth_configured})
+
+        if upper_method == "GET" and parts == ["login"]:
+            if not oauth_configured:
+                return _finish(
+                    503,
+                    {"error": "oauth_not_configured", "message": "GitHub App sign-in is not configured"},
+                )
+            state = secrets.token_urlsafe(24)
+            params: dict[str, str] = {
+                "client_id": oauth_client_id,
+                "scope": "read:user user:email",
+                "state": state,
+            }
+            public_origin = (os.environ.get("ACS_PUBLIC_ORIGIN") or "").strip().rstrip("/")
+            host_hdr = (headers.get("Host") or "").strip() if headers else ""
+            if public_origin:
+                params["redirect_uri"] = f"{public_origin}/api/workspace/callback"
+            elif host_hdr:
+                scheme = "https" if _is_https(headers) else "http"
+                params["redirect_uri"] = f"{scheme}://{host_hdr}/api/workspace/callback"
+            auth_url = f"https://github.com/login/oauth/authorize?{urllib.parse.urlencode(params)}"
+            return _finish(
+                302,
+                None,
+                extra_headers=[
+                    ("Location", auth_url),
+                    ("Set-Cookie", _cookie_header(headers, "acs_oauth_state", state, path="/api/workspace", max_age=600)),
+                ],
+            )
+
+        if upper_method == "GET" and parts == ["callback"]:
+            if not oauth_configured:
+                return _finish(
+                    503,
+                    {"error": "oauth_not_configured", "message": "GitHub App sign-in is not configured"},
+                )
+            code = str(query.get("code", [""])[0] or "").strip()
+            state = str(query.get("state", [""])[0] or "").strip()
+            expected_state = _cookie_value(headers, "acs_oauth_state")
+            if not code or not state or not expected_state or not hmac.compare_digest(state, expected_state):
+                raise ValidationError("Invalid or expired OAuth state")
+            exchanger = github_oauth_exchanger or (
+                lambda c: _default_github_oauth_exchange(c, oauth_client_id, oauth_client_secret)
+            )
+            resolved = exchanger(code)
+            if not resolved:
+                raise AuthenticationError("GitHub OAuth code exchange failed")
+            handle, email = resolved
+            sess = store.create_session(handle, email=email)
+            return _finish(
+                302,
+                None,
+                mask_acs_tokens=False,
+                extra_headers=[
+                    ("Location", "/workspace"),
+                    ("Set-Cookie", _cookie_header(headers, "acs_oauth_state", "", path="/api/workspace", max_age=0)),
+                    ("Set-Cookie", _cookie_header(headers, "acs_session", sess["session_token"], path="/", max_age=86400)),
+                ],
+            )
+
         if upper_method == "POST" and parts == ["auth", "session"]:
             body = _parse_json_body(raw_body)
             if github_user_resolver is not None:
@@ -102,14 +278,27 @@ def handle_workspace_http(
                 default_org_id=body.get("org_id"),
                 ttl_seconds=ttl,
             )
-            return _finish(200, result, mask_acs_tokens=False)
+            return _finish(
+                200,
+                result,
+                mask_acs_tokens=False,
+                extra_headers=[
+                    ("Set-Cookie", _cookie_header(headers, "acs_session", result["session_token"], path="/", max_age=ttl))
+                ],
+            )
 
         if upper_method == "POST" and parts == ["auth", "logout"]:
-            token = _bearer(headers)
+            token = _session_credential(headers)
             if not token:
-                raise AuthenticationError("Missing bearer session token")
+                raise AuthenticationError("Missing session credential")
             revoked = store.revoke_session(token)
-            return _finish(200, {"revoked": revoked})
+            return _finish(
+                200,
+                {"revoked": revoked},
+                extra_headers=[
+                    ("Set-Cookie", _cookie_header(headers, "acs_session", "", path="/", max_age=0)),
+                ],
+            )
 
         # 2. Current user & connected AI apps
         if upper_method == "GET" and parts == ["me"]:
@@ -136,7 +325,7 @@ def handle_workspace_http(
 
         # 3. Broker execute (accepts either acs_lease_ or acs_sess_)
         if upper_method == "POST" and parts == ["broker", "execute"]:
-            cred = _bearer(headers)
+            cred = _session_credential(headers)
             if not cred:
                 raise AuthenticationError("Missing bearer lease or session token")
             body = _parse_json_body(raw_body)
@@ -335,3 +524,28 @@ def handle_workspace_http(
             {"error": "validation_error", "message": str(exc)},
             mask_acs_tokens=True,
         )
+
+
+def handle_workspace_http(
+    method: str,
+    raw_path: str,
+    headers: Any,
+    raw_body: bytes | str | None,
+    *,
+    store: WorkspaceStore,
+    broker: KeyBroker,
+    github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
+    github_inviter: Callable[[str, str], bool] | None = None,
+) -> tuple[int, Any]:
+    """Backwards-compatible wrapper returning `(status_code, body)`."""
+    status, body, _ = handle_workspace_http_with_headers(
+        method,
+        raw_path,
+        headers,
+        raw_body,
+        store=store,
+        broker=broker,
+        github_user_resolver=github_user_resolver,
+        github_inviter=github_inviter,
+    )
+    return status, body

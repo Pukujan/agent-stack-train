@@ -13,12 +13,21 @@ services:
       - "${AGENT_STACK_BIND_HOST:-127.0.0.1}:8765:8765"
     environment:
       AGENT_STACK_MCP_TOKEN: ${AGENT_STACK_MCP_TOKEN}
+      AGENT_STACK_WORKSPACE_DB: ${AGENT_STACK_WORKSPACE_DB:-/data/workspace.db}
       OCTO_URL: ${OCTO_URL:-https://octodb.design-bakery.com/api}
       OCTO_STACK_WS_KEY: ${OCTO_STACK_WS_KEY}
       GH_TOKEN: ${GH_TOKEN:-}
+      ACS_GITHUB_CLIENT_ID: ${ACS_GITHUB_CLIENT_ID:-}
+      ACS_GITHUB_CLIENT_SECRET: ${ACS_GITHUB_CLIENT_SECRET:-}
+      ACS_PUBLIC_ORIGIN: ${ACS_PUBLIC_ORIGIN:-https://acs.design-bakery.com}
+    volumes:
+      - workspace-state:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  workspace-state: {}

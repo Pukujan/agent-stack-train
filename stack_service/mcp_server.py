@@ -26,7 +26,7 @@ from . import __version__
 from .key_broker import KeyBroker
 from .mcp_tools import TOOL_DEFINITIONS, TOOL_HANDLERS, redact_secrets
 from .studio_kit import list_studio_kit_resources, read_studio_kit_resource, resolve_studio_kit_dir
-from .workspace_api import handle_workspace_http
+from .workspace_api import handle_workspace_http_with_headers
 from .workspace_store import WorkspaceError, WorkspaceStore, normalize_repo
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -467,6 +467,8 @@ def create_http_server(
     key_broker: KeyBroker | None = None,
     github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
     github_inviter: Callable[[str, str], bool] | None = None,
+    github_oauth_config: tuple[str, str] | None = None,
+    github_oauth_exchanger: Callable[[str], tuple[str, str | None] | None] | None = None,
 ) -> ThreadingHTTPServer:
     """Create the HTTP MCP + workspace + healthcheck server without blocking."""
     if auth_token == "":
@@ -491,12 +493,21 @@ def create_http_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             print(f"[agent-stack-mcp] {self.address_string()} - {format % args}", file=sys.stderr)
 
-        def _send_json(self, status: int, body: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            body: Any,
+            *,
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
             encoded = json.dumps(body).encode("utf-8") if body is not None else b""
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if body is not None:
+                self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
+            for hdr_name, hdr_val in extra_headers or ():
+                self.send_header(hdr_name, hdr_val)
             self.end_headers()
             if encoded:
                 self.wfile.write(encoded)
@@ -525,7 +536,7 @@ def create_http_server(
             raw_body = self._read_optional_body()
             if raw_body is None:
                 return True
-            status, payload = handle_workspace_http(
+            status, payload, extra_headers = handle_workspace_http_with_headers(
                 method,
                 self.path,
                 self.headers,
@@ -534,8 +545,10 @@ def create_http_server(
                 broker=active_broker,
                 github_user_resolver=github_user_resolver,
                 github_inviter=github_inviter,
+                github_oauth_config=github_oauth_config,
+                github_oauth_exchanger=github_oauth_exchanger,
             )
-            self._send_json(status, payload)
+            self._send_json(status, payload, extra_headers=extra_headers)
             return True
 
         def do_OPTIONS(self) -> None:  # noqa: N802

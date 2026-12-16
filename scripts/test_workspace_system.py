@@ -277,6 +277,95 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_browser_oauth_and_cookie_session_flow(self) -> None:
+        """Verify auth/status, /login, /callback CSRF & cookie session, /me, and /logout."""
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect)
+
+        def raw_req(url: str, *, method: str = "GET", cookie: str = "") -> tuple[int, dict, str]:
+            hdrs = {"User-Agent": "acs-browser-test"}
+            if cookie:
+                hdrs["Cookie"] = cookie
+            req = urllib.request.Request(url, headers=hdrs, method=method)
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                return exc.code, dict(exc.headers.items()), exc.read().decode("utf-8", errors="replace")
+
+        server = create_http_server(
+            "127.0.0.1",
+            0,
+            auth_token="owner-svc-token",
+            workspace_store=self.store,
+            key_broker=self.broker,
+            github_oauth_config=("gh_client_123", "gh_secret_456"),
+            github_oauth_exchanger=lambda code: ("pujan", "pujan@example.com") if code == "good-code" else None,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. Unauthenticated auth/status reports oauth_configured=True
+            st, _hdrs, txt = raw_req(f"{base}/api/workspace/auth/status")
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(txt), {"authenticated": False, "oauth_configured": True})
+
+            # 2. /login redirects to GitHub and sets acs_oauth_state cookie
+            st, hdrs, _ = raw_req(f"{base}/api/workspace/login")
+            self.assertEqual(st, 302)
+            self.assertIn("github.com/login/oauth/authorize", hdrs.get("Location", ""))
+            state_cookie = hdrs.get("Set-Cookie", "").split(";", 1)[0]
+            self.assertTrue(state_cookie.startswith("acs_oauth_state="))
+            state_val = state_cookie.split("=", 1)[1]
+
+            # 3. Mismatched CSRF state fails closed with 400
+            st, _, _ = raw_req(f"{base}/api/workspace/callback?code=good-code&state=wrong", cookie=state_cookie)
+            self.assertEqual(st, 400)
+
+            # 4. Valid callback sets HttpOnly acs_session cookie and redirects to /workspace
+            req = urllib.request.Request(
+                f"{base}/api/workspace/callback?code=good-code&state={state_val}",
+                headers={"User-Agent": "acs-browser-test", "Cookie": state_cookie},
+            )
+            try:
+                opener.open(req, timeout=5)
+                self.fail("Expected 302 redirect")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 302)
+                self.assertEqual(exc.headers.get("Location"), "/workspace")
+                cookies = exc.headers.get_all("Set-Cookie") or []
+                sess_cookies = [c for c in cookies if c.startswith("acs_session=acs_sess_")]
+                self.assertEqual(len(sess_cookies), 1)
+                sess_cookie = sess_cookies[0].split(";", 1)[0]
+
+            # 5. Browser cookie authenticates /auth/status and /me
+            st, _, txt = raw_req(f"{base}/api/workspace/auth/status", cookie=sess_cookie)
+            self.assertEqual(st, 200)
+            status_body = json.loads(txt)
+            self.assertTrue(status_body["authenticated"])
+            self.assertEqual(status_body["user"]["handle"], "pujan")
+
+            st, _, txt = raw_req(f"{base}/api/workspace/me", cookie=sess_cookie)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(txt)["user"]["handle"], "pujan")
+
+            # 6. Logout revokes session & clears cookie
+            st, hdrs, _ = raw_req(f"{base}/api/workspace/auth/logout", method="POST", cookie=sess_cookie)
+            self.assertEqual(st, 200)
+            self.assertIn("Max-Age=0", hdrs.get("Set-Cookie", ""))
+
+            st, _, _ = raw_req(f"{base}/api/workspace/me", cookie=sess_cookie)
+            self.assertEqual(st, 401)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_250_step_property_state_machine_fuzzer(self) -> None:
         """Randomized 250-step state-machine check enforcing INV-1..INV-10 at every step."""
         rng = random.Random(20261215)
