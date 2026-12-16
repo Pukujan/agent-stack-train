@@ -575,6 +575,83 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
         self.assertTrue(del_body["deleted"])
         self.assertEqual(self.store.list_user_orgs("pukujan"), [])
 
+    def test_single_workspace_collection_scoping_four_actions_and_db_migration(self) -> None:
+        """Verify legacy key_bindings/key_leases migration, explicit 4 actions, and collection narrowing."""
+        import sqlite3
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "legacy_keys.db"
+            conn = sqlite3.connect(db_file)
+            conn.executescript(
+                """
+                CREATE TABLE organizations (org_id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_handle TEXT NOT NULL, created_at REAL NOT NULL);
+                CREATE TABLE org_members (org_id TEXT NOT NULL, handle TEXT NOT NULL, email TEXT, base_role TEXT NOT NULL, joined_at REAL NOT NULL, PRIMARY KEY (org_id, handle));
+                CREATE TABLE projects (org_id TEXT NOT NULL, repo TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', dev_workspace_label TEXT NOT NULL DEFAULT '', prod_workspace_label TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, PRIMARY KEY (org_id, repo));
+                CREATE TABLE project_permissions (org_id TEXT NOT NULL, repo TEXT NOT NULL, handle TEXT NOT NULL, role TEXT, dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0, live_app_data INTEGER NOT NULL DEFAULT 0, publisher INTEGER NOT NULL DEFAULT 0, working_key_lease INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, PRIMARY KEY (org_id, repo, handle));
+                CREATE TABLE invites (invite_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, target_kind TEXT NOT NULL, target_value TEXT NOT NULL, repos_json TEXT NOT NULL, base_role TEXT NOT NULL, dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0, live_app_data INTEGER NOT NULL DEFAULT 0, publisher INTEGER NOT NULL DEFAULT 0, working_key_lease INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, github_dispatched INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL, created_at REAL NOT NULL, claimed_by TEXT, claimed_at REAL, revoked_at REAL);
+                CREATE TABLE sessions (session_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, handle TEXT NOT NULL, email TEXT, default_org_id TEXT, github_access_token TEXT, github_scopes TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL);
+                CREATE TABLE key_bindings (binding_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, repo TEXT NOT NULL, lane TEXT NOT NULL, target_ref TEXT NOT NULL, secret_ciphertext TEXT NOT NULL, secret_fingerprint TEXT NOT NULL, allowed_actions_json TEXT NOT NULL, created_by TEXT NOT NULL, created_at REAL NOT NULL, UNIQUE (org_id, repo, lane));
+                CREATE TABLE key_leases (lease_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, org_id TEXT NOT NULL, repo TEXT NOT NULL, handle TEXT NOT NULL, lane TEXT NOT NULL, scopes_json TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            mstore = WorkspaceStore(db_file)
+            mbroker = KeyBroker(mstore, upstream_executor=lambda b, a, p: {"ok": True, "action": a})
+            try:
+                mstore.create_organization("mig-org", "Migrated", "owner1")
+                mstore.add_project("owner1", "mig-org", "owner1/app")
+                saved = mbroker.register_binding(
+                    "owner1",
+                    "mig-org",
+                    "owner1/app",
+                    lane="dev_test",
+                    target_ref="single-octo-ws",
+                    upstream_secret="octo_live_ws_mig_12345",
+                    allowed_actions=("read", "write", "edit", "delete"),
+                    allowed_collections="dev_memory, test_*",
+                )
+                self.assertEqual(saved["allowed_collections"], ["dev_memory", "test_*"])
+                lease = mbroker.mint_lease(
+                    "owner1",
+                    "mig-org",
+                    "owner1/app",
+                    scopes=("read", "edit", "delete"),
+                    collections="dev_memory",
+                )
+                self.assertEqual(lease["collections"], ["dev_memory"])
+                res = mbroker.execute_brokered(
+                    lease["lease_token"],
+                    "mig-org",
+                    "owner1/app",
+                    action="edit",
+                    payload={"path": "/rag/documents", "body": {"collection": "dev_memory"}},
+                )
+                self.assertTrue(res["ok"])
+                # Narrowing binding removes dev_memory immediately even for an active lease
+                mbroker.register_binding(
+                    "owner1",
+                    "mig-org",
+                    "owner1/app",
+                    lane="dev_test",
+                    target_ref="single-octo-ws",
+                    upstream_secret="octo_live_ws_mig_12345",
+                    allowed_actions=("read", "write"),
+                    allowed_collections=["test_only"],
+                )
+                with self.assertRaises(AuthorizationError):
+                    mbroker.execute_brokered(
+                        lease["lease_token"],
+                        "mig-org",
+                        "owner1/app",
+                        action="read",
+                        payload={"path": "/rag/query", "body": {"filter": {"collection": "dev_memory"}}},
+                    )
+            finally:
+                mstore.close()
+
     def test_250_step_property_state_machine_fuzzer(self) -> None:
         """Randomized 250-step state-machine check enforcing INV-1..INV-10 at every step."""
         rng = random.Random(20261215)

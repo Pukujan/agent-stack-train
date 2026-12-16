@@ -631,7 +631,12 @@ def handle_workspace_http_with_headers(
                 if upper_method == "POST" and tail == ["bindings"]:
                     _, sess = _require_session(headers, store)
                     body = _parse_json_body(raw_body)
-                    actions = tuple(body["allowed_actions"]) if isinstance(body.get("allowed_actions"), list) else ("read", "write")
+                    actions = (
+                        tuple(body["allowed_actions"])
+                        if isinstance(body.get("allowed_actions"), list)
+                        else ("read", "write", "edit")
+                    )
+                    allowed_collections = body.get("allowed_collections") if "allowed_collections" in body else ("*",)
                     saved = broker.register_binding(
                         sess["handle"],
                         org_id,
@@ -640,6 +645,7 @@ def handle_workspace_http_with_headers(
                         target_ref=str(body.get("target_ref") or ""),
                         upstream_secret=str(body.get("upstream_secret") or ""),
                         allowed_actions=actions,
+                        allowed_collections=allowed_collections,
                     )
                     return _finish(201, saved)
 
@@ -651,7 +657,12 @@ def handle_workspace_http_with_headers(
                     _, sess = _require_session(headers, store)
                     body = _parse_json_body(raw_body)
                     ttl = int(body.get("ttl_seconds") or 3600)
-                    scopes = body.get("scopes") if isinstance(body.get("scopes"), list) else ["read", "write"]
+                    scopes = (
+                        body["scopes"]
+                        if isinstance(body.get("scopes"), list)
+                        else ["read", "write", "edit"]
+                    )
+                    collections = body.get("collections") if "collections" in body else None
                     lease = broker.mint_lease(
                         sess["handle"],
                         org_id,
@@ -659,6 +670,7 @@ def handle_workspace_http_with_headers(
                         lane=str(body.get("lane") or "dev_test"),
                         ttl_seconds=ttl,
                         scopes=scopes,
+                        collections=collections,
                     )
                     return _finish(201, lease, mask_acs_tokens=False)
 

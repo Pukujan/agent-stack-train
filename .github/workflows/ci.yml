@@ -55,8 +55,9 @@ jobs:
       - name: The thin CLI and 6-tool MCP service tests pass
         run: python scripts/test_stack_service.py
 
-      - name: The workspace multitenancy, metamorphic, adversarial, and holdout suites pass
+      - name: The workspace multitenancy, formal key-proxy, metamorphic, adversarial, and holdout suites pass
         run: |
+          python verification/key_proxy/check_model.py
           python scripts/test_workspace_system.py
           python scripts/test_workspace_metamorphic.py
           python scripts/test_workspace_adversarial.py

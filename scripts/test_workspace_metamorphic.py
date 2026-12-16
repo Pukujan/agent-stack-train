@@ -185,6 +185,122 @@ class WorkspaceMetamorphicTests(unittest.TestCase):
             self.assertNotIn(raw_secret, scrubbed)
             self.assertIn("[REDACTED]", scrubbed)
 
+    def test_m6_collection_narrowing_monotonicity(self) -> None:
+        """M6: Narrowing allowed collections can only reduce (never add) reachable targets."""
+        store = WorkspaceStore(":memory:")
+        broker = KeyBroker(store, upstream_executor=lambda b, a, p: {"ok": True})
+        try:
+            store.create_organization("org-m6", "Org M6", "owner_m6")
+            store.add_project("owner_m6", "org-m6", "owner_m6/app")
+            store.create_invite(
+                "owner_m6",
+                "org-m6",
+                "eng_m6",
+                ["owner_m6/app"],
+                dev_ledger_and_test_data=True,
+                working_key_lease=True,
+            )
+            store.create_session("eng_m6")
+
+            broker.register_binding(
+                "owner_m6",
+                "org-m6",
+                "owner_m6/app",
+                lane="dev_test",
+                target_ref="single-octo",
+                upstream_secret="octo_live_ws_m6_secret",
+                allowed_actions=("read", "write", "edit", "delete"),
+                allowed_collections=["dev_memory", "test_*"],
+            )
+            wide_lease = broker.mint_lease(
+                "eng_m6", "org-m6", "owner_m6/app", scopes=("read", "write", "edit"), collections=["dev_memory", "test_*"]
+            )
+            narrow_lease = broker.mint_lease(
+                "eng_m6", "org-m6", "owner_m6/app", scopes=("read", "write", "edit"), collections=["dev_memory"]
+            )
+
+            probes = [
+                ("read", {"path": "/rag/query", "body": {"filter": {"collection": "dev_memory"}}}),
+                ("write", {"path": "/rag/documents", "body": {"collection": "test_qa"}}),
+                ("edit", {"path": "/rag/documents", "body": {"collection": "test_staging"}}),
+                ("read", {"path": "/rag/query", "body": {"filter": {"collection": "classified_customers"}}}),
+            ]
+
+            def verdict(tok: str, act: str, payload: dict) -> bool:
+                try:
+                    broker.execute_brokered(tok, "org-m6", "owner_m6/app", action=act, payload=payload)
+                    return True
+                except AuthorizationError:
+                    return False
+
+            for act, pld in probes:
+                wide_ok = verdict(wide_lease["lease_token"], act, pld)
+                narrow_ok = verdict(narrow_lease["lease_token"], act, pld)
+                if narrow_ok:
+                    self.assertTrue(wide_ok)
+            self.assertTrue(verdict(wide_lease["lease_token"], "write", probes[1][1]))
+            self.assertFalse(verdict(narrow_lease["lease_token"], "write", probes[1][1]))
+            self.assertFalse(verdict(wide_lease["lease_token"], "read", probes[3][1]))
+        finally:
+            store.close()
+
+    def test_m7_four_action_scope_monotonicity(self) -> None:
+        """M7: Action scopes read/write/edit/delete are strictly monotone subsets of binding permissions."""
+        store = WorkspaceStore(":memory:")
+        broker = KeyBroker(store, upstream_executor=lambda b, a, p: {"ok": True, "action": a})
+        try:
+            store.create_organization("org-m7", "Org M7", "owner_m7")
+            store.add_project("owner_m7", "org-m7", "owner_m7/app")
+            store.create_invite(
+                "owner_m7",
+                "org-m7",
+                "eng_m7",
+                ["owner_m7/app"],
+                base_role="admin",
+                dev_ledger_and_test_data=True,
+                working_key_lease=True,
+            )
+            store.create_session("eng_m7")
+
+            # Admin enables read + edit (no write, no delete)
+            broker.register_binding(
+                "eng_m7",
+                "org-m7",
+                "owner_m7/app",
+                lane="dev_test",
+                target_ref="single-octo",
+                upstream_secret="octo_live_ws_m7_secret",
+                allowed_actions=("read", "edit"),
+                allowed_collections=["dev_memory"],
+            )
+            lease_re = broker.mint_lease(
+                "eng_m7", "org-m7", "owner_m7/app", scopes=("read", "edit"), collections=["dev_memory"]
+            )
+            lease_ro = broker.mint_lease(
+                "eng_m7", "org-m7", "owner_m7/app", scopes=("read",), collections=["dev_memory"]
+            )
+
+            def act_ok(tok: str, act: str) -> bool:
+                try:
+                    broker.execute_brokered(
+                        tok,
+                        "org-m7",
+                        "owner_m7/app",
+                        action=act,
+                        payload={"path": "/rag/documents", "body": {"collection": "dev_memory"}},
+                    )
+                    return True
+                except AuthorizationError:
+                    return False
+
+            for act in ("read", "write", "edit", "delete"):
+                if act_ok(lease_ro["lease_token"], act):
+                    self.assertTrue(act_ok(lease_re["lease_token"], act))
+            self.assertEqual([act_ok(lease_re["lease_token"], a) for a in ("read", "write", "edit", "delete")], [True, False, True, False])
+            self.assertEqual([act_ok(lease_ro["lease_token"], a) for a in ("read", "write", "edit", "delete")], [True, False, False, False])
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
