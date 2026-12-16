@@ -225,6 +225,7 @@ def _schema_sql() -> str:
         secret_ciphertext TEXT NOT NULL,
         secret_fingerprint TEXT NOT NULL,
         allowed_actions_json TEXT NOT NULL,
+        allowed_collections_json TEXT NOT NULL DEFAULT '["*"]',
         created_by TEXT NOT NULL,
         created_at REAL NOT NULL,
         UNIQUE (org_id, repo, lane),
@@ -239,6 +240,7 @@ def _schema_sql() -> str:
         handle TEXT NOT NULL,
         lane TEXT NOT NULL,
         scopes_json TEXT NOT NULL,
+        collections_json TEXT NOT NULL DEFAULT '["*"]',
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
         revoked_at REAL,
@@ -327,6 +329,12 @@ class WorkspaceStore:
                 self._conn.execute("ALTER TABLE sessions ADD COLUMN github_access_token TEXT")
             if "github_scopes" not in sess_cols:
                 self._conn.execute("ALTER TABLE sessions ADD COLUMN github_scopes TEXT NOT NULL DEFAULT ''")
+            bind_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(key_bindings)").fetchall()}
+            if "allowed_collections_json" not in bind_cols:
+                self._conn.execute("ALTER TABLE key_bindings ADD COLUMN allowed_collections_json TEXT NOT NULL DEFAULT '[\"*\"]'")
+            lease_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(key_leases)").fetchall()}
+            if "collections_json" not in lease_cols:
+                self._conn.execute("ALTER TABLE key_leases ADD COLUMN collections_json TEXT NOT NULL DEFAULT '[\"*\"]'")
             self._conn.commit()
 
     def close(self) -> None:

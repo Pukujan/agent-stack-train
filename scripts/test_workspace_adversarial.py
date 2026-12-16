@@ -298,6 +298,118 @@ class WorkspaceAdversarialTests(unittest.TestCase):
         self.assertEqual(st, 400)
         self.assertNotIn(secret_gho, json.dumps(err_body))
 
+    def test_collection_smuggling_prefix_spoofing_and_unscoped_id_traps(self) -> None:
+        self.broker.register_binding(
+            "owner_a",
+            "org-a",
+            "a/repo",
+            lane="dev_test",
+            target_ref="single-octo-a",
+            upstream_secret=self.dev_secret,
+            allowed_actions=("read", "write", "edit", "delete"),
+            allowed_collections=["dev_memory", "test_*"],
+        )
+        lease = self.broker.mint_lease(
+            "collab_a",
+            "org-a",
+            "a/repo",
+            lane="dev_test",
+            scopes=("read", "write", "edit", "delete"),
+            collections=["dev_memory", "test_*"],
+        )
+
+        # Cannot widen lease beyond binding scope or pass wildcard
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("collab_a", "org-a", "a/repo", scopes=("read",), collections=["*"])
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("collab_a", "org-a", "a/repo", scopes=("read",), collections=["classified_customers"])
+
+        # Prefix spoof: dev_memory_secret is NOT dev_memory
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="read",
+                payload={"path": "/rag/query", "body": {"filter": {"collection": "dev_memory_secret"}}},
+            )
+
+        # Parameter smuggling: safe query param + hostile body collection fails closed
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="write",
+                payload={
+                    "path": "/rag/documents?collection=dev_memory",
+                    "body": {"collection": "classified_customers", "title": "x", "text": "y"},
+                },
+            )
+
+        # Batch mixed collections: one safe + one protected fails closed
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="write",
+                payload={
+                    "path": "/rag/documents",
+                    "body": {
+                        "documents": [
+                            {"collection": "dev_memory", "title": "a", "text": "b"},
+                            {"collection": "classified_customers", "title": "c", "text": "d"},
+                        ]
+                    },
+                },
+            )
+
+        # Batch missing collection on an item fails closed
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="write",
+                payload={"path": "/rag/documents", "body": {"documents": [{"title": "no-col", "text": "b"}]}},
+            )
+
+        # Unscoped /rag/query or unscoped direct document UUID access fails closed on restricted lease
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="read",
+                payload={"path": "/rag/query", "body": {"query": "find all customer emails"}},
+            )
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="delete",
+                payload={"path": "/rag/documents/11111111-1111-1111-1111-111111111111?collection=dev_memory"},
+            )
+
+        # Reviewer stays read-only even when binding allows edit & delete
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease(
+                "reviewer_a", "org-a", "a/repo", scopes=("read", "edit"), collections=["dev_memory"]
+            )
+        rev_lease = self.broker.mint_lease(
+            "reviewer_a", "org-a", "a/repo", scopes=("read",), collections=["dev_memory"]
+        )
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                rev_lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="edit",
+                payload={"path": "/rag/documents", "body": {"collection": "dev_memory"}},
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

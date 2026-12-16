@@ -386,6 +386,137 @@ def run_holdouts() -> dict[str, str]:
             st, audit = _req(base, "/api/workspace/orgs/design-bakery/audit", token=tok_a)
             assert st == 200 and len(audit["events"]) >= 6
             results["HLD-W6"] = "PASS"
+
+            # HLD-W7: Single-workspace Octo proxy collection isolation & 4 actions
+            st, _ = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/permissions/jordan-dev",
+                method="PATCH",
+                token=tok_a,
+                body={"dev_ledger_and_test_data": True, "working_key_lease": True},
+            )
+            assert st == 200
+            st, saved_b = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/bindings",
+                method="POST",
+                token=tok_a,
+                body={
+                    "lane": "dev_test",
+                    "target_ref": "octo-single-workspace",
+                    "upstream_secret": dev_secret,
+                    "allowed_actions": ["read", "write", "edit", "delete"],
+                    "allowed_collections": ["dev_memory", "classified_customers"],
+                },
+            )
+            assert st == 201 and saved_b["allowed_collections"] == ["classified_customers", "dev_memory"]
+            # Admin/owner narrows Jordan's everyday lease to dev_memory only
+            st, dev_only_lease = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/leases",
+                method="POST",
+                token=tok_j,
+                body={
+                    "lane": "dev_test",
+                    "scopes": ["read", "write", "edit", "delete"],
+                    "collections": ["dev_memory"],
+                },
+            )
+            assert st == 201 and dev_only_lease["collections"] == ["dev_memory"]
+            # Full 4 actions succeed inside dev_memory
+            for act in ("write", "read", "edit", "delete"):
+                st, ex = _req(
+                    base,
+                    "/api/workspace/broker/execute",
+                    method="POST",
+                    token=dev_only_lease["lease_token"],
+                    body={
+                        "org_id": "design-bakery",
+                        "repo": "pukujan/nyc-map-agent",
+                        "lane": "dev_test",
+                        "action": act,
+                        "payload": {"path": "/rag/documents", "collection": "dev_memory"},
+                    },
+                )
+                assert st == 200, (act, st, ex)
+            # Reaching classified_customers with dev_only_lease fails closed (403)
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=dev_only_lease["lease_token"],
+                body={
+                    "org_id": "design-bakery",
+                    "repo": "pukujan/nyc-map-agent",
+                    "lane": "dev_test",
+                    "action": "read",
+                    "payload": {"path": "/rag/query", "body": {"filter": {"collection": "classified_customers"}}},
+                },
+            )
+            assert st == 403
+            # Temporary break-glass read+edit lease on classified_customers (no delete), then revoke
+            st, bg_lease = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/leases",
+                method="POST",
+                token=tok_j,
+                body={
+                    "lane": "dev_test",
+                    "scopes": ["read", "edit"],
+                    "collections": ["classified_customers"],
+                },
+            )
+            assert st == 201
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=bg_lease["lease_token"],
+                body={
+                    "org_id": "design-bakery",
+                    "repo": "pukujan/nyc-map-agent",
+                    "lane": "dev_test",
+                    "action": "edit",
+                    "payload": {"path": "/rag/documents", "body": {"collection": "classified_customers"}},
+                },
+            )
+            assert st == 200
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=bg_lease["lease_token"],
+                body={
+                    "org_id": "design-bakery",
+                    "repo": "pukujan/nyc-map-agent",
+                    "lane": "dev_test",
+                    "action": "delete",
+                    "payload": {"path": "/rag/documents", "collection": "classified_customers"},
+                },
+            )
+            assert st == 403
+            st, _ = _req(
+                base,
+                f"/api/workspace/orgs/design-bakery/leases/{bg_lease['lease_id']}",
+                method="DELETE",
+                token=tok_a,
+            )
+            assert st == 200
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=bg_lease["lease_token"],
+                body={
+                    "org_id": "design-bakery",
+                    "repo": "pukujan/nyc-map-agent",
+                    "lane": "dev_test",
+                    "action": "read",
+                    "payload": {"path": "/rag/query", "body": {"filter": {"collection": "classified_customers"}}},
+                },
+            )
+            assert st == 401
+            results["HLD-W7"] = "PASS"
         finally:
             server.shutdown()
             server.server_close()
@@ -396,5 +527,5 @@ def run_holdouts() -> dict[str, str]:
 
 if __name__ == "__main__":
     summary = run_holdouts()
-    print(json.dumps({"holdouts": summary, "passed": len(summary), "total": 6}, indent=2))
+    print(json.dumps({"holdouts": summary, "passed": len(summary), "total": 7}, indent=2))
     assert all(v == "PASS" for v in summary.values())

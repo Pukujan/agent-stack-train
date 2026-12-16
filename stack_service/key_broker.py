@@ -19,7 +19,7 @@ import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .workspace_store import (
     ROLE_RANK,
@@ -36,8 +36,130 @@ from .workspace_store import (
     normalize_repo,
 )
 
-VALID_BROKER_ACTIONS = frozenset({"read", "write", "delete"})
-_NON_OWNER_LEASE_SCOPES = frozenset({"read", "write"})
+VALID_BROKER_ACTIONS = frozenset({"read", "write", "edit", "delete"})
+_COLLECTION_PATTERN_RE = re.compile(r"^(?:\*|[a-z0-9][a-z0-9_.-]{0,62}\*?)$")
+_COLLECTION_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
+_UNSCOPED_DOC_ID_RE = re.compile(r"^/(?:api/)?rag/documents/([^/?#]+)")
+_METADATA_SAFE_PATHS = frozenset({"/capabilities", "/api/capabilities", "/health", "/api/health"})
+
+
+def normalize_collection_patterns(
+    raw: Sequence[str] | str | None,
+    *,
+    default_all: bool = True,
+) -> list[str]:
+    """Normalize allowed collection/namespace patterns (`*`, exact slug, or `prefix_*`)."""
+    if raw is None:
+        if default_all:
+            return ["*"]
+        raise ValidationError("At least one collection pattern is required")
+
+    if isinstance(raw, str):
+        parts = [part.strip().lower() for part in raw.split(",")]
+    elif isinstance(raw, Sequence):
+        parts = [str(item or "").strip().lower() for item in raw]
+    else:
+        raise ValidationError("Collection patterns must be a list or comma-separated string")
+
+    cleaned = [p for p in parts if p]
+    if not cleaned:
+        raise ValidationError("At least one valid collection pattern is required")
+
+    for pat in cleaned:
+        if ".." in pat or "/" in pat or "\\" in pat or "%" in pat or not _COLLECTION_PATTERN_RE.match(pat):
+            raise ValidationError(f"Invalid collection or namespace pattern: {pat}")
+
+    if "*" in cleaned:
+        return ["*"]
+    return sorted(set(cleaned))
+
+
+def _pattern_covers(parent: str, child: str) -> bool:
+    if parent == "*" or parent == child:
+        return True
+    if parent.endswith("*"):
+        return child.startswith(parent[:-1])
+    return False
+
+
+def collection_pattern_covers(parent_patterns: Sequence[str], child_patterns: Sequence[str]) -> bool:
+    """Return True iff every child pattern is wholly covered by at least one parent pattern."""
+    return all(any(_pattern_covers(p, c) for p in parent_patterns) for c in child_patterns)
+
+
+def collection_matches(target: str, allowed_patterns: Sequence[str]) -> bool:
+    """Return True iff concrete collection/namespace `target` matches `allowed_patterns`."""
+    clean = (target or "").strip().lower()
+    if not clean or not _COLLECTION_VALUE_RE.match(clean):
+        return False
+    return any(_pattern_covers(p, clean) for p in allowed_patterns)
+
+
+def _append_collection_values(raw: Any, out: list[str]) -> None:
+    if raw is None:
+        return
+    if isinstance(raw, str):
+        for part in raw.split(","):
+            val = part.strip().lower()
+            if val:
+                out.append(val)
+    elif isinstance(raw, list):
+        for item in raw:
+            val = str(item or "").strip().lower()
+            if val:
+                out.append(val)
+    else:
+        raise ValidationError("Collection target must be a string or list")
+
+
+def _extract_request_collections(payload: dict[str, Any]) -> tuple[list[str], bool, bool]:
+    """Extract all target collections/namespaces across path query, payload, body, filter, and batch items."""
+    found: list[str] = []
+    raw_path = str(payload.get("path") or "/capabilities").strip()
+    split = urllib.parse.urlsplit(raw_path)
+    clean_path = split.path.rstrip("/") or "/"
+    is_unscoped_id_path = bool(_UNSCOPED_DOC_ID_RE.match(clean_path))
+
+    qs = urllib.parse.parse_qs(split.query)
+    for key in ("collection", "namespace", "collections"):
+        for val in qs.get(key, ()):
+            _append_collection_values(val, found)
+
+    for key in ("collection", "namespace", "collections"):
+        _append_collection_values(payload.get(key), found)
+
+    has_unscoped_batch_item = False
+    body = payload.get("body")
+    if isinstance(body, dict):
+        body_default: list[str] = []
+        for key in ("collection", "namespace", "collections"):
+            _append_collection_values(body.get(key), body_default)
+        found.extend(body_default)
+
+        flt = body.get("filter")
+        if isinstance(flt, dict):
+            for key in ("collection", "namespace", "collections"):
+                _append_collection_values(flt.get(key), found)
+
+        docs = body.get("documents")
+        if isinstance(docs, list) and docs:
+            for item in docs:
+                if not isinstance(item, dict):
+                    has_unscoped_batch_item = True
+                    continue
+                item_cols: list[str] = []
+                for key in ("collection", "namespace"):
+                    _append_collection_values(item.get(key), item_cols)
+                if item_cols:
+                    found.extend(item_cols)
+                elif not body_default and not found:
+                    has_unscoped_batch_item = True
+
+    deduped = list(dict.fromkeys(found))
+    for col in deduped:
+        if "*" in col or not _COLLECTION_VALUE_RE.match(col):
+            raise ValidationError(f"Invalid runtime collection or namespace target: {col}")
+    return deduped, is_unscoped_id_path, has_unscoped_batch_item
 
 _ENV_SECRET_NAMES = (
     "OCTO_SANDBOX_WS_KEY",
@@ -120,8 +242,37 @@ def _default_upstream_executor(
         path = "/" + path
     if ".." in path:
         raise ValidationError("Invalid upstream path")
-    method = "GET" if action == "read" and not payload.get("body") else "POST"
-    body_bytes = json.dumps(payload["body"]).encode("utf-8") if payload.get("body") is not None else None
+    if octo_base.endswith("/api") and path.startswith("/api/"):
+        path = path[len("/api") :]
+
+    body_obj = dict(payload["body"]) if isinstance(payload.get("body"), dict) else payload.get("body")
+    top_col = str(payload.get("collection") or "").strip().lower()
+
+    if action == "read":
+        method = "POST" if body_obj is not None else "GET"
+    elif action == "write":
+        method = "POST"
+    elif action == "edit":
+        req_method = str(payload.get("method") or "").strip().upper()
+        if req_method in {"POST", "PATCH", "PUT"}:
+            method = req_method
+        elif path.split("?", 1)[0].startswith("/rag/documents"):
+            method = "POST"
+        else:
+            method = "PATCH"
+    elif action == "delete":
+        method = "DELETE"
+    else:
+        raise ValidationError("Unsupported broker action")
+
+    if top_col:
+        if isinstance(body_obj, dict) and "collection" not in body_obj and "namespace" not in body_obj:
+            body_obj["collection"] = top_col
+        elif body_obj is None and "collection=" not in path and "namespace=" not in path:
+            sep = "&" if "?" in path else "?"
+            path = f"{path}{sep}collection={urllib.parse.quote(top_col, safe='')}"
+
+    body_bytes = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
     headers = {
         "Authorization": f"Bearer {binding['upstream_secret']}",
         "User-Agent": "agent-stack-broker",
@@ -138,7 +289,12 @@ def _default_upstream_executor(
                 parsed = {"text": raw}
             return {"status": resp.status, "lane": binding["lane"], "target_ref": binding["target_ref"], "data": parsed}
     except urllib.error.HTTPError as exc:
-        return {"status": exc.code, "lane": binding["lane"], "target_ref": binding["target_ref"], "error": exc.reason}
+        err_raw = exc.read().decode("utf-8", errors="replace") if hasattr(exc, "read") else ""
+        try:
+            err_parsed = json.loads(err_raw) if err_raw else None
+        except ValueError:
+            err_parsed = err_raw or None
+        return {"status": exc.code, "lane": binding["lane"], "target_ref": binding["target_ref"], "error": err_parsed or exc.reason}
 
 
 class KeyBroker:
@@ -168,7 +324,8 @@ class KeyBroker:
         lane: str,
         target_ref: str,
         upstream_secret: str,
-        allowed_actions: tuple[str, ...] = ("read", "write"),
+        allowed_actions: Sequence[str] = ("read", "write", "edit"),
+        allowed_collections: Sequence[str] | str | None = ("*",),
     ) -> dict[str, Any]:
         """Register or replace an upstream key binding for a project's `dev_test` or `prod` lane."""
         norm_actor = normalize_handle(actor_handle)
@@ -180,9 +337,10 @@ class KeyBroker:
         clean_secret = (upstream_secret or "").strip()
         if not clean_ref or not clean_secret:
             raise ValidationError("Both target_ref and upstream_secret are required")
-        actions = sorted({a for a in allowed_actions if a in VALID_BROKER_ACTIONS})
+        actions = sorted({str(a).strip().lower() for a in allowed_actions if str(a).strip().lower() in VALID_BROKER_ACTIONS})
         if not actions:
             raise ValidationError("At least one valid action is required")
+        norm_collections = normalize_collection_patterns(allowed_collections, default_all=True)
 
         with self._store._lock:  # noqa: SLF001
             self._store._require_project(norm_org, norm_repo)  # noqa: SLF001
@@ -193,8 +351,6 @@ class KeyBroker:
                 raise AuthorizationError("Production bindings are strictly owner-only")
             if ROLE_RANK[access["role"]] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can configure key bindings")
-            if lane != "prod" and "delete" in actions and access["role"] != "owner":
-                actions = [a for a in actions if a != "delete"]
 
             binding_id = f"bind_{secrets.token_hex(6)}"
             fingerprint = hashlib.sha256(clean_secret.encode("utf-8")).hexdigest()[:10]
@@ -203,13 +359,14 @@ class KeyBroker:
                 """
                 INSERT INTO key_bindings (
                     binding_id, org_id, repo, lane, target_ref, secret_ciphertext,
-                    secret_fingerprint, allowed_actions_json, created_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    secret_fingerprint, allowed_actions_json, allowed_collections_json, created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(org_id, repo, lane) DO UPDATE SET
                     target_ref = excluded.target_ref,
                     secret_ciphertext = excluded.secret_ciphertext,
                     secret_fingerprint = excluded.secret_fingerprint,
                     allowed_actions_json = excluded.allowed_actions_json,
+                    allowed_collections_json = excluded.allowed_collections_json,
                     created_by = excluded.created_by,
                     created_at = excluded.created_at
                 """,
@@ -222,6 +379,7 @@ class KeyBroker:
                     clean_secret,
                     fingerprint,
                     json.dumps(actions),
+                    json.dumps(norm_collections),
                     norm_actor,
                     ts,
                 ),
@@ -231,11 +389,16 @@ class KeyBroker:
                 norm_actor,
                 "key_binding.saved",
                 f"{norm_repo}:{lane}",
-                {"target_ref": clean_ref, "fingerprint": fingerprint, "actions": actions},
+                {
+                    "target_ref": clean_ref,
+                    "fingerprint": fingerprint,
+                    "actions": actions,
+                    "collections": norm_collections,
+                },
             )
             self._store._conn.commit()  # noqa: SLF001
             saved = self._store._conn.execute(  # noqa: SLF001
-                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, created_at FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
+                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, allowed_collections_json, created_at FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
                 (norm_org, norm_repo, lane),
             ).fetchone()
 
@@ -247,6 +410,7 @@ class KeyBroker:
             "target_ref": saved["target_ref"],
             "secret_fingerprint": saved["secret_fingerprint"],
             "allowed_actions": json.loads(saved["allowed_actions_json"]),
+            "allowed_collections": json.loads(saved["allowed_collections_json"]),
             "created_at": saved["created_at"],
         }
 
@@ -261,7 +425,7 @@ class KeyBroker:
             if not access["allowed"]:
                 raise AuthorizationError("Caller has no access to this project")
             rows = self._store._conn.execute(  # noqa: SLF001
-                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, created_at FROM key_bindings WHERE org_id = ? AND repo = ? ORDER BY lane ASC",
+                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, allowed_collections_json, created_at FROM key_bindings WHERE org_id = ? AND repo = ? ORDER BY lane ASC",
                 (norm_org, norm_repo),
             ).fetchall()
         out: list[dict[str, Any]] = []
@@ -277,6 +441,7 @@ class KeyBroker:
                     "target_ref": r["target_ref"],
                     "secret_fingerprint": r["secret_fingerprint"],
                     "allowed_actions": json.loads(r["allowed_actions_json"]),
+                    "allowed_collections": json.loads(r["allowed_collections_json"]),
                     "created_at": r["created_at"],
                 }
             )
@@ -290,9 +455,10 @@ class KeyBroker:
         *,
         lane: str = "dev_test",
         ttl_seconds: int = 3600,
-        scopes: tuple[str, ...] | list[str] = ("read", "write"),
+        scopes: Sequence[str] = ("read", "write", "edit"),
+        collections: Sequence[str] | str | None = None,
     ) -> dict[str, Any]:
-        """Mint a short-lived, revocable `acs_lease_` token pinned to one project lane."""
+        """Mint a short-lived, revocable `acs_lease_` token pinned to project lane, scopes & collections."""
         norm_actor = normalize_handle(actor_handle)
         norm_org = normalize_org_id(org_id)
         norm_repo = normalize_repo(repo)
@@ -308,6 +474,8 @@ class KeyBroker:
             raise ValidationError("At least one lease scope is required")
         if "server_management" in requested_scopes:
             raise AuthorizationError("Server Management scope cannot be leased")
+        if any(s not in VALID_BROKER_ACTIONS for s in requested_scopes):
+            raise ValidationError("Invalid scope requested")
 
         with self._store._lock:  # noqa: SLF001
             self._store._require_project(norm_org, norm_repo)  # noqa: SLF001
@@ -318,21 +486,16 @@ class KeyBroker:
             is_owner = access["role"] == "owner"
             perms = access["permissions"]
             if not is_owner:
-                if any(s not in _NON_OWNER_LEASE_SCOPES for s in requested_scopes):
-                    raise AuthorizationError("Non-owners may only lease read or write")
                 if lane == "prod":
                     if access["role"] == "reviewer" or not perms["live_app_data"]:
                         raise AuthorizationError("Live app data access is not enabled for this teammate")
                 elif not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
                     raise AuthorizationError("Working key lease is not enabled for this teammate")
-                if access["role"] == "reviewer" and "write" in requested_scopes:
-                    raise AuthorizationError("Reviewers are read-only and cannot lease write scope")
-            else:
-                if any(s not in VALID_BROKER_ACTIONS for s in requested_scopes):
-                    raise ValidationError("Invalid scope requested")
+                if access["role"] == "reviewer" and any(s != "read" for s in requested_scopes):
+                    raise AuthorizationError("Reviewers are read-only and cannot lease write, edit, or delete scope")
 
             binding = self._store._conn.execute(  # noqa: SLF001
-                "SELECT binding_id, allowed_actions_json FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
+                "SELECT binding_id, allowed_actions_json, allowed_collections_json FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
                 (norm_org, norm_repo, lane),
             ).fetchone()
             if binding is None:
@@ -342,6 +505,15 @@ class KeyBroker:
             if not set(requested_scopes).issubset(allowed_on_binding):
                 raise AuthorizationError("Requested scopes exceed configured lane binding")
 
+            binding_cols = normalize_collection_patterns(json.loads(binding["allowed_collections_json"]))
+            lease_cols = (
+                normalize_collection_patterns(collections, default_all=True)
+                if collections is not None
+                else list(binding_cols)
+            )
+            if not collection_pattern_covers(binding_cols, lease_cols):
+                raise AuthorizationError("Requested collections exceed configured binding scope")
+
             raw_lease = f"acs_lease_{secrets.token_urlsafe(24)}"
             lease_id = f"lease_{secrets.token_hex(8)}"
             ts = self._store.now()
@@ -349,8 +521,8 @@ class KeyBroker:
             self._store._conn.execute(  # noqa: SLF001
                 """
                 INSERT INTO key_leases (
-                    lease_id, token_hash, org_id, repo, handle, lane, scopes_json, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    lease_id, token_hash, org_id, repo, handle, lane, scopes_json, collections_json, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     lease_id,
@@ -360,6 +532,7 @@ class KeyBroker:
                     norm_actor,
                     lane,
                     json.dumps(requested_scopes),
+                    json.dumps(lease_cols),
                     ts,
                     expires_at,
                 ),
@@ -369,7 +542,12 @@ class KeyBroker:
                 norm_actor,
                 "lease.minted",
                 f"{norm_repo}:{lane}",
-                {"lease_id": lease_id, "scopes": requested_scopes, "expires_at": expires_at},
+                {
+                    "lease_id": lease_id,
+                    "scopes": requested_scopes,
+                    "collections": lease_cols,
+                    "expires_at": expires_at,
+                },
             )
             self._store._conn.commit()  # noqa: SLF001
 
@@ -380,6 +558,7 @@ class KeyBroker:
             "repo": norm_repo,
             "lane": lane,
             "scopes": requested_scopes,
+            "collections": lease_cols,
             "expires_at": expires_at,
         }
 
@@ -432,9 +611,11 @@ class KeyBroker:
         if lane not in VALID_LANES:
             raise ValidationError("Lane must be dev_test or prod")
         if action not in VALID_BROKER_ACTIONS:
-            raise ValidationError("Action must be read, write, or delete")
+            raise ValidationError("Action must be read, write, edit, or delete")
 
         all_secrets = self.all_upstream_secrets() + (cred,)
+        payload_dict = payload or {}
+        lease_cols: list[str] | None = None
 
         with self._store._lock:  # noqa: SLF001
             if cred.startswith("acs_lease_"):
@@ -456,6 +637,7 @@ class KeyBroker:
                 lease_scopes = set(json.loads(lease["scopes_json"]))
                 if action not in lease_scopes:
                     raise AuthorizationError("Action exceeds lease scopes")
+                lease_cols = normalize_collection_patterns(json.loads(lease["collections_json"]))
                 actor_handle = lease["handle"]
             elif cred.startswith("acs_sess_"):
                 sess = self._store.resolve_session(cred)
@@ -478,8 +660,6 @@ class KeyBroker:
                     raise AuthorizationError("Project data and key access has been switched off")
                 if access["role"] == "reviewer" and action != "read":
                     raise AuthorizationError("Reviewers are read-only")
-                if action == "delete":
-                    raise AuthorizationError("Delete action is strictly owner-only")
 
             binding = self._store._conn.execute(  # noqa: SLF001
                 "SELECT * FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
@@ -491,6 +671,22 @@ class KeyBroker:
             if action not in allowed_on_binding:
                 raise AuthorizationError("Action is not permitted on this binding")
 
+            binding_cols = normalize_collection_patterns(json.loads(binding["allowed_collections_json"]))
+            effective_cols = lease_cols if lease_cols is not None else binding_cols
+            targets, is_unscoped_id_path, has_unscoped_batch_item = _extract_request_collections(payload_dict)
+
+            if binding_cols != ["*"] or effective_cols != ["*"]:
+                raw_path = str(payload_dict.get("path") or "/capabilities").strip()
+                clean_path = urllib.parse.urlsplit(raw_path).path.rstrip("/") or "/"
+                if clean_path not in _METADATA_SAFE_PATHS:
+                    if is_unscoped_id_path:
+                        raise AuthorizationError("Direct document ID access requires unrestricted workspace scope")
+                    if has_unscoped_batch_item or not targets:
+                        raise AuthorizationError("Explicit collection or namespace is required for scoped leases")
+                    for col in targets:
+                        if not (collection_matches(col, binding_cols) and collection_matches(col, effective_cols)):
+                            raise AuthorizationError(f"Collection '{col}' is outside allowed workspace scopes")
+
             binding_ctx = {
                 "binding_id": binding["binding_id"],
                 "org_id": binding["org_id"],
@@ -498,11 +694,12 @@ class KeyBroker:
                 "lane": binding["lane"],
                 "target_ref": binding["target_ref"],
                 "upstream_secret": binding["secret_ciphertext"],
+                "allowed_collections": binding_cols,
             }
             all_secrets = all_secrets + (binding["secret_ciphertext"],)
 
         try:
-            raw_result = self._upstream(binding_ctx, action, payload or {})
+            raw_result = self._upstream(binding_ctx, action, payload_dict)
         except Exception as exc:
             scrubbed_err = scrub_secret_variants(str(exc), all_secrets, mask_acs_tokens=True)
             raise WorkspaceError(f"Upstream broker call failed: {scrubbed_err}") from None
@@ -513,7 +710,11 @@ class KeyBroker:
                 actor_handle,
                 "broker.executed",
                 f"{norm_repo}:{lane}",
-                {"action": action, "target_ref": binding_ctx["target_ref"]},
+                {
+                    "action": action,
+                    "target_ref": binding_ctx["target_ref"],
+                    "collections": targets,
+                },
             )
             self._store._conn.commit()  # noqa: SLF001
 
