@@ -581,6 +581,37 @@ class StackServiceTests(unittest.TestCase):
             self.assertEqual(headers["X-Octo-Key"], "octo_live_ws_proj_abc")
             self.assertEqual(headers["X-Publish-Token"], "pub-proj-xyz")
 
+    def test_start_task_survives_rag_timeout_with_graph_and_studio_kit(self) -> None:
+        class _RagTimeoutOcto(_FakeOctoClient):
+            def request(self, method: str, path: str, *, body: dict[str, Any] | None = None, **kwargs: Any) -> _FakeResponse:
+                if method == "POST" and path == "/rag/query":
+                    raise TimeoutError("The read operation timed out")
+                return super().request(method, path, body=body, **kwargs)
+
+        fake_octo = _RagTimeoutOcto(
+            graph_rows=[
+                {
+                    "decisionKey": "dec-1",
+                    "decisionTitle": "Disposable local",
+                    "taskKey": "issue-138",
+                    "taskTitle": "Connect stack",
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_dir = self._write_fake_studio_kit(Path(tmp))
+            out = stack_start_task(
+                {"repo": "Pukujan/agent-stack-train", "query": "primary button"},
+                octo_client=fake_octo,
+                access={"role": "owner", "studio_kit_dir": str(kit_dir)},
+            )
+            self.assertTrue(out["octo_connected"])
+            self.assertTrue(out["within_budget"])
+            self.assertEqual(out["affected_tasks"][0]["task_key"], "issue-138")
+            self.assertEqual(out["harness_access"]["studio_kit"], "unlocked")
+            self.assertEqual(out["harness_access"]["octo_ledger"], "unlocked")
+            self.assertTrue(any("dev_memory query skipped" in w for w in out["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

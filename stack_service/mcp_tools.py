@@ -168,7 +168,10 @@ def _resolve_octo_client(
 ) -> tuple[Any | None, str | None, str | None]:
     """Return ``(client, workspace_id, note)`` without failing if offline."""
     if octo_client is not None:
-        caps = octo_client.request("GET", "/capabilities")
+        try:
+            caps = octo_client.request("GET", "/capabilities")
+        except Exception as exc:
+            return None, None, redact_secrets(str(exc))
         if caps.status != 200 or not isinstance(caps.data, dict):
             return None, None, f"Octo capabilities check failed ({caps.status})"
         ws_id = str((caps.data.get("token") or {}).get("workspaceId") or "")
@@ -182,7 +185,7 @@ def _resolve_octo_client(
     override_key = (octo_key_override or "").strip()
     if override_key:
         base = os.environ.get("OCTO_URL") or mod.DEFAULT_BASE
-        client = mod.OctoClient(override_key, base=base, timeout=15)
+        client = mod.OctoClient(override_key, base=base, timeout=12)
     elif not allow_server_octo:
         return (
             None,
@@ -194,11 +197,11 @@ def _resolve_octo_client(
             base, key = mod.load_env_config(env_file)
         except RuntimeError as exc:
             return None, None, str(exc)
-        client = mod.OctoClient(key, base=base, timeout=15)
+        client = mod.OctoClient(key, base=base, timeout=12)
 
     try:
         caps = client.request("GET", "/capabilities")
-    except RuntimeError as exc:
+    except Exception as exc:
         return None, None, redact_secrets(str(exc), (override_key,))
     if caps.status != 200 or not isinstance(caps.data, dict):
         return None, None, f"Octo capabilities check returned {caps.status}"
@@ -296,63 +299,70 @@ def stack_start_task(
     affected_tasks: list[dict[str, Any]] = []
     octo_connected = False
     trace_sent = False
+    secret_hint = tuple(s for s in (getattr(client, "key", ""), octo_key_override or "", github_token or "") if s)
 
     if client is not None and ws_id:
         octo_connected = True
-        q_res = client.request(
-            "POST",
-            "/rag/query",
-            body={
-                "workspaceId": ws_id,
-                "query": query,
-                "filter": {"collection": collection},
-                "limit": 5,
-            },
-        )
-        if q_res.status == 200 and isinstance(q_res.data, dict):
-            for match in q_res.data.get("matches") or []:
-                if not isinstance(match, dict):
-                    continue
-                meta = match.get("metadata") if isinstance(match.get("metadata"), dict) else {}
-                snippet = str(match.get("text") or match.get("snippet") or "")
-                decisions.append(
-                    {
-                        "document_id": str(match.get("documentId") or match.get("id") or ""),
-                        "title": str(match.get("title") or meta.get("title") or ""),
-                        "score": match.get("score"),
-                        "excerpt": _truncate_text(snippet, 320),
-                    }
-                )
-        else:
-            warnings.append(f"Octo dev_memory query unavailable ({q_res.status})")
-
-        g_res = client.request(
-            "POST",
-            "/graph/query",
-            body={
-                "workspaceId": ws_id,
-                "namespace": graph_namespace,
-                "language": "cypher",
-                "query": (
-                    "MATCH (d:Decision)-[:AFFECTS]->(t:OpenTask) "
-                    "RETURN d.key AS decisionKey, d.title AS decisionTitle, "
-                    "t.key AS taskKey, t.title AS taskTitle LIMIT 10"
-                ),
-            },
-        )
-        if g_res.status == 200 and isinstance(g_res.data, dict):
-            for row in g_res.data.get("rows") or []:
-                if isinstance(row, dict):
-                    affected_tasks.append(
+        try:
+            q_res = client.request(
+                "POST",
+                "/rag/query",
+                body={
+                    "workspaceId": ws_id,
+                    "query": query,
+                    "filter": {"collection": collection},
+                    "limit": 5,
+                },
+            )
+            if q_res.status == 200 and isinstance(q_res.data, dict):
+                for match in q_res.data.get("matches") or []:
+                    if not isinstance(match, dict):
+                        continue
+                    meta = match.get("metadata") if isinstance(match.get("metadata"), dict) else {}
+                    snippet = str(match.get("text") or match.get("snippet") or "")
+                    decisions.append(
                         {
-                            "decision_key": str(row.get("decisionKey") or row.get("d.key") or ""),
-                            "decision_title": str(row.get("decisionTitle") or row.get("d.title") or ""),
-                            "task_key": str(row.get("taskKey") or row.get("t.key") or ""),
-                            "task_title": str(row.get("taskTitle") or row.get("t.title") or ""),
+                            "document_id": str(match.get("documentId") or match.get("id") or ""),
+                            "title": str(match.get("title") or meta.get("title") or ""),
+                            "score": match.get("score"),
+                            "excerpt": _truncate_text(snippet, 320),
                         }
                     )
-        else:
-            warnings.append(f"Octo dependency graph lookup returned {g_res.status} in namespace '{graph_namespace}'")
+            else:
+                warnings.append(f"Octo dev_memory query unavailable ({q_res.status})")
+        except Exception as exc:
+            warnings.append(f"Octo dev_memory query skipped: {redact_secrets(str(exc), secret_hint)}")
+
+        try:
+            g_res = client.request(
+                "POST",
+                "/graph/query",
+                body={
+                    "workspaceId": ws_id,
+                    "namespace": graph_namespace,
+                    "language": "cypher",
+                    "query": (
+                        "MATCH (d:Decision)-[:AFFECTS]->(t:OpenTask) "
+                        "RETURN d.key AS decisionKey, d.title AS decisionTitle, "
+                        "t.key AS taskKey, t.title AS taskTitle LIMIT 10"
+                    ),
+                },
+            )
+            if g_res.status == 200 and isinstance(g_res.data, dict):
+                for row in g_res.data.get("rows") or []:
+                    if isinstance(row, dict):
+                        affected_tasks.append(
+                            {
+                                "decision_key": str(row.get("decisionKey") or row.get("d.key") or ""),
+                                "decision_title": str(row.get("decisionTitle") or row.get("d.title") or ""),
+                                "task_key": str(row.get("taskKey") or row.get("t.key") or ""),
+                                "task_title": str(row.get("taskTitle") or row.get("t.title") or ""),
+                            }
+                        )
+            else:
+                warnings.append(f"Octo dependency graph lookup returned {g_res.status} in namespace '{graph_namespace}'")
+        except Exception as exc:
+            warnings.append(f"Octo dependency graph lookup skipped: {redact_secrets(str(exc), secret_hint)}")
     elif octo_note:
         warnings.append(f"Octo memory offline: {octo_note}")
 
