@@ -40,7 +40,9 @@ VALID_BROKER_ACTIONS = frozenset({"read", "write", "edit", "delete"})
 _COLLECTION_PATTERN_RE = re.compile(r"^(?:\*|[a-z0-9][a-z0-9_.-]{0,62}\*?)$")
 _COLLECTION_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 _UNSCOPED_DOC_ID_RE = re.compile(r"^/(?:api/)?rag/documents/([^/?#]+)")
-_METADATA_SAFE_PATHS = frozenset({"/capabilities", "/api/capabilities", "/health", "/api/health"})
+_METADATA_SAFE_PATHS = frozenset(
+    {"/capabilities", "/api/capabilities", "/health", "/api/health", "/workspaces", "/api/workspaces"}
+)
 
 
 def normalize_collection_patterns(
@@ -678,7 +680,7 @@ class KeyBroker:
             if binding_cols != ["*"] or effective_cols != ["*"]:
                 raw_path = str(payload_dict.get("path") or "/capabilities").strip()
                 clean_path = urllib.parse.urlsplit(raw_path).path.rstrip("/") or "/"
-                if clean_path not in _METADATA_SAFE_PATHS:
+                if not (action == "read" and clean_path in _METADATA_SAFE_PATHS):
                     if is_unscoped_id_path:
                         raise AuthorizationError("Direct document ID access requires unrestricted workspace scope")
                     if has_unscoped_batch_item or not targets:

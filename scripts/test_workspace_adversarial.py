@@ -410,6 +410,36 @@ class WorkspaceAdversarialTests(unittest.TestCase):
                 payload={"path": "/rag/documents", "body": {"collection": "dev_memory"}},
             )
 
+        # Read-only workspace discovery (/workspaces) succeeds for scoped leases,
+        # while writes/edits/deletes and subpaths (/workspaces/<id>/keys|members) fail closed.
+        for ok_path in ("/workspaces", "/api/workspaces"):
+            ws_res = self.broker.execute_brokered(
+                lease["lease_token"],
+                "org-a",
+                "a/repo",
+                action="read",
+                payload={"path": ok_path},
+            )
+            self.assertEqual(ws_res["data"], "ok")
+        for bad_act in ("write", "edit", "delete"):
+            with self.assertRaises(AuthorizationError):
+                self.broker.execute_brokered(
+                    lease["lease_token"],
+                    "org-a",
+                    "a/repo",
+                    action=bad_act,
+                    payload={"path": "/workspaces", "body": {"name": "evil"}},
+                )
+        for bad_subpath in ("/workspaces/ws-123/keys", "/workspaces/ws-123/members"):
+            with self.assertRaises(AuthorizationError):
+                self.broker.execute_brokered(
+                    lease["lease_token"],
+                    "org-a",
+                    "a/repo",
+                    action="read",
+                    payload={"path": bad_subpath},
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
