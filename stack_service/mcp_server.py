@@ -23,8 +23,11 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from . import __version__
+from .key_broker import KeyBroker
 from .mcp_tools import TOOL_DEFINITIONS, TOOL_HANDLERS, redact_secrets
 from .studio_kit import list_studio_kit_resources, read_studio_kit_resource, resolve_studio_kit_dir
+from .workspace_api import handle_workspace_http_with_headers
+from .workspace_store import WorkspaceError, WorkspaceStore, normalize_repo
 
 PROTOCOL_VERSION = "2024-11-05"
 MAX_HTTP_BODY_BYTES = 1_048_576
@@ -337,6 +340,7 @@ def _authorize_request(
     auth_cache: _TTLAuthCache,
     publish_tokens: str | dict[str, str] | None,
     studio_kit_dir: Path | str | None,
+    workspace_store: WorkspaceStore | None = None,
 ) -> RequestAccess | None:
     bearer = _bearer_token(headers.get("Authorization"))
     hdr_gh_token = (headers.get("X-GitHub-Token") or "").strip() or None
@@ -353,6 +357,42 @@ def _authorize_request(
             octo_key=hdr_octo_key,
             allow_server_octo=True,
             publish_unlocked=True,
+            studio_kit_dir=studio_kit_dir,
+        )
+
+    # 1b. Unified workspace session bearer (`acs_sess_...`) -> live role & toggle sync.
+    if workspace_store is not None and bearer.startswith("acs_sess_"):
+        try:
+            sess = workspace_store.resolve_session(bearer)
+        except WorkspaceError:
+            return None
+        if hdr_gh_repo:
+            try:
+                norm_repo = normalize_repo(hdr_gh_repo)
+            except WorkspaceError:
+                return None
+            access = workspace_store.resolve_effective_access(sess["handle"], norm_repo)
+            if not access["allowed"]:
+                return None
+            perms = access["permissions"]
+            return RequestAccess(
+                role=access["role"],
+                github_user=sess["handle"],
+                github_repo=norm_repo,
+                github_token=hdr_gh_token,
+                octo_key=hdr_octo_key,
+                allow_server_octo=bool(perms["dev_ledger_and_test_data"] or access["role"] == "owner"),
+                publish_unlocked=bool(perms["publisher"] or access["role"] == "owner"),
+                studio_kit_dir=studio_kit_dir,
+            )
+        is_any_owner = any(org.get("base_role") == "owner" for org in sess.get("orgs", []))
+        return RequestAccess(
+            role="owner" if is_any_owner else "collaborator",
+            github_user=sess["handle"],
+            github_token=hdr_gh_token,
+            octo_key=hdr_octo_key,
+            allow_server_octo=is_any_owner,
+            publish_unlocked=is_any_owner,
             studio_kit_dir=studio_kit_dir,
         )
 
@@ -423,8 +463,14 @@ def create_http_server(
     octo_verifier: Callable[[str], bool] | None = None,
     publish_tokens: str | dict[str, str] | None = None,
     studio_kit_dir: str | Path | None = None,
+    workspace_store: WorkspaceStore | None = None,
+    key_broker: KeyBroker | None = None,
+    github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
+    github_inviter: Callable[[str, str], bool] | None = None,
+    github_oauth_config: tuple[str, str] | None = None,
+    github_oauth_exchanger: Callable[[str], tuple[str, str | None] | None] | None = None,
 ) -> ThreadingHTTPServer:
-    """Create the HTTP MCP + healthcheck server without blocking."""
+    """Create the HTTP MCP + workspace + healthcheck server without blocking."""
     if auth_token == "":
         expected_token: str | None = None
     elif auth_token is not None:
@@ -439,6 +485,7 @@ def create_http_server(
     gh_verify = github_verifier or _default_github_verifier
     octo_verify = octo_verifier or _default_octo_verifier
     auth_cache = _TTLAuthCache(ttl_seconds=300)
+    active_broker = key_broker if key_broker is not None else (KeyBroker(workspace_store) if workspace_store is not None else None)
 
     class _McpHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -446,17 +493,78 @@ def create_http_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             print(f"[agent-stack-mcp] {self.address_string()} - {format % args}", file=sys.stderr)
 
-        def _send_json(self, status: int, body: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            body: Any,
+            *,
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
             encoded = json.dumps(body).encode("utf-8") if body is not None else b""
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if body is not None:
+                self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
+            for hdr_name, hdr_val in extra_headers or ():
+                self.send_header(hdr_name, hdr_val)
             self.end_headers()
             if encoded:
                 self.wfile.write(encoded)
 
+        def _read_optional_body(self) -> bytes | None:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or raw_len == "":
+                return b""
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"error": "invalid_content_length"})
+                return None
+            if length < 0 or length > MAX_HTTP_BODY_BYTES:
+                self._send_json(413 if length > MAX_HTTP_BODY_BYTES else 400, {"error": "invalid_body_size"})
+                return None
+            return self.rfile.read(length) if length > 0 else b""
+
+        def _dispatch_workspace(self, method: str) -> bool:
+            route_path = self.path.split("?", 1)[0]
+            if not (route_path == "/api/workspace" or route_path.startswith("/api/workspace/")):
+                return False
+            if workspace_store is None or active_broker is None:
+                self._send_json(404, {"error": "not_found"})
+                return True
+            raw_body = self._read_optional_body()
+            if raw_body is None:
+                return True
+            status, payload, extra_headers = handle_workspace_http_with_headers(
+                method,
+                self.path,
+                self.headers,
+                raw_body,
+                store=workspace_store,
+                broker=active_broker,
+                github_user_resolver=github_user_resolver,
+                github_inviter=github_inviter,
+                github_oauth_config=github_oauth_config,
+                github_oauth_exchanger=github_oauth_exchanger,
+            )
+            self._send_json(status, payload, extra_headers=extra_headers)
+            return True
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            route_path = self.path.split("?", 1)[0]
+            if workspace_store is not None and (route_path == "/api/workspace" or route_path.startswith("/api/workspace/")):
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(404, {"error": "not_found"})
+
         def do_GET(self) -> None:  # noqa: N802
+            if self._dispatch_workspace("GET"):
+                return
             if self.path.split("?", 1)[0] == "/health":
                 self._send_json(
                     200,
@@ -466,12 +574,25 @@ def create_http_server(
                         "version": __version__,
                         "tools": len(TOOL_DEFINITIONS),
                         "studio_kit": resolve_studio_kit_dir(studio_kit_dir) is not None,
+                        "workspace_enabled": workspace_store is not None,
                     },
                 )
                 return
             self._send_json(404, {"error": "not_found"})
 
+        def do_PATCH(self) -> None:  # noqa: N802
+            if self._dispatch_workspace("PATCH"):
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if self._dispatch_workspace("DELETE"):
+                return
+            self._send_json(404, {"error": "not_found"})
+
         def do_POST(self) -> None:  # noqa: N802
+            if self._dispatch_workspace("POST"):
+                return
             if self.path.split("?", 1)[0] != "/mcp":
                 self._send_json(404, {"error": "not_found"})
                 return
@@ -486,6 +607,7 @@ def create_http_server(
                 auth_cache=auth_cache,
                 publish_tokens=publish_tokens,
                 studio_kit_dir=studio_kit_dir,
+                workspace_store=workspace_store,
             )
             if access is None:
                 self._send_json(401, {"error": "unauthorized"})
@@ -518,8 +640,17 @@ def create_http_server(
 
 
 def serve_http(host: str = "127.0.0.1", port: int = 8765, *, auth_token: str | None = None) -> int:
-    """Run the HTTP MCP server until interrupted."""
-    server = create_http_server(host, port, auth_token=auth_token)
+    """Run the HTTP MCP + optional workspace server until interrupted."""
+    db_path = (os.environ.get("AGENT_STACK_WORKSPACE_DB") or "").strip()
+    store = WorkspaceStore(db_path) if db_path else None
+    broker = KeyBroker(store) if store is not None else None
+    server = create_http_server(
+        host,
+        port,
+        auth_token=auth_token,
+        workspace_store=store,
+        key_broker=broker,
+    )
     bound_host, bound_port = server.server_address[:2]
     print(f"[agent-stack-mcp] listening on http://{bound_host}:{bound_port} (6 tools)", file=sys.stderr)
     try:
@@ -528,4 +659,6 @@ def serve_http(host: str = "127.0.0.1", port: int = 8765, *, auth_token: str | N
         pass
     finally:
         server.server_close()
+        if store is not None:
+            store.close()
     return 0

@@ -55,6 +55,13 @@ jobs:
       - name: The thin CLI and 6-tool MCP service tests pass
         run: python scripts/test_stack_service.py
 
+      - name: The workspace multitenancy, metamorphic, adversarial, and holdout suites pass
+        run: |
+          python scripts/test_workspace_system.py
+          python scripts/test_workspace_metamorphic.py
+          python scripts/test_workspace_adversarial.py
+          python scripts/run_workspace_holdouts.py
+
       - name: The root pull-request template is PCM's
         run: python scripts/test_pr_template.py
 
