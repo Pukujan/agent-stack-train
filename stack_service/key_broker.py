@@ -316,13 +316,14 @@ class KeyBroker:
                 raise AuthorizationError("Caller has no access to this project")
 
             is_owner = access["role"] == "owner"
-            if lane != "dev_test" and not is_owner:
-                raise AuthorizationError("Production lane is strictly owner-only")
+            perms = access["permissions"]
             if not is_owner:
                 if any(s not in _NON_OWNER_LEASE_SCOPES for s in requested_scopes):
-                    raise AuthorizationError("Non-owners may only lease read or write on dev_test")
-                perms = access["permissions"]
-                if not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
+                    raise AuthorizationError("Non-owners may only lease read or write")
+                if lane == "prod":
+                    if access["role"] == "reviewer" or not perms["live_app_data"]:
+                        raise AuthorizationError("Live app data access is not enabled for this teammate")
+                elif not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
                     raise AuthorizationError("Working key lease is not enabled for this teammate")
                 if access["role"] == "reviewer" and "write" in requested_scopes:
                     raise AuthorizationError("Reviewers are read-only and cannot lease write scope")
@@ -468,11 +469,12 @@ class KeyBroker:
                 raise AuthorizationError("Teammate no longer belongs to this project")
 
             is_owner = access["role"] == "owner"
-            if lane != "dev_test" and not is_owner:
-                raise AuthorizationError("Production lane is strictly owner-only")
+            perms = access["permissions"]
             if not is_owner:
-                perms = access["permissions"]
-                if not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
+                if lane == "prod":
+                    if access["role"] == "reviewer" or not perms["live_app_data"]:
+                        raise AuthorizationError("Live app data access has been switched off for this teammate")
+                elif not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
                     raise AuthorizationError("Project data and key access has been switched off")
                 if access["role"] == "reviewer" and action != "read":
                     raise AuthorizationError("Reviewers are read-only")

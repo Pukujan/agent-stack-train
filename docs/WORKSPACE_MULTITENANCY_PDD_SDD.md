@@ -21,12 +21,12 @@ Octo already provides per-workspace isolation, role-capped workspace API keys (`
 
 1. **Two Strict Data Lanes per Project:**
    - **`dev_test` lane (Default Collaborator Target):** Points to the project's **Engineering Ledger (`dev_memory` / `dev_decisions`) and Synthetic / Staging Test Data** Octo workspace (or test Vault relays). Safe for teammates' AI agents to read and write.
-   - **`prod` lane (Strictly Owner-Only):** Points to live customer/app data and production infrastructure. Non-owners can **never** mint `prod` leases or execute `prod` broker actions.
+   - **`prod` lane (OFF by Default — Owner-Controlled `live_app_data` Switch):** Points to real app data and evals. Disabled by default for every non-owner; when an organization owner explicitly enables `live_app_data` for a `collaborator` or `admin` on a specific project, that teammate can mint short-lived `prod` leases strictly capped at `read` and `write` (never `delete`, never raw keys, never `prod` binding registration) and loses access immediately when the owner switches `live_app_data` back OFF.
    - **`server_management` (Strictly Owner-Only):** Never exposed on any shared web API, teammate toggle, or `/mcp` endpoint.
 
 2. **Server-Side Key Bindings + Short-Lived Scoped `acs_lease_` Tokens:**
    - Raw upstream secrets (Octo workspace keys, test API keys, publishing credentials) are registered server-side in `KeyBroker` (or backed by Octo's encrypted Vault) and **never returned in plaintext** to any teammate or agent.
-   - When an owner enables `dev_ledger_and_test_data` or `working_key_lease` for a collaborator on a project, that collaborator (or their AI app) can mint a time-limited, project-scoped `acs_lease_...` token pinned strictly to `(org_id, repo, user, lane="dev_test", scopes=("read", "write"))`—never `delete`, never `prod`, never `server_management`.
+   - When an owner enables `dev_ledger_and_test_data` / `working_key_lease` (for `dev_test`) or explicitly enables `live_app_data` (for `prod` read+write), that teammate can mint a time-limited, project-scoped `acs_lease_...` token pinned strictly to `(org_id, repo, user, lane, scopes)`—never `delete` for non-owners, never `server_management`.
    - Every broker execution re-reads **live** organization membership and project switches from `WorkspaceStore`, so toggling a switch OFF or revoking a lease/session breaks access **immediately** (including on `/mcp`).
 
 3. **Unified Session Auth Across Web & `/mcp`:**
@@ -41,12 +41,12 @@ Octo already provides per-workspace isolation, role-capped workspace API keys (`
 | ID | Invariant | Verification Layer |
 | --- | --- | --- |
 | **INV-1** | **Strict Multi-Org Tenant Isolation:** Members of Org A can never list, view, invite, toggle, lease, broker, or audit Org B resources. | Unit, Property Fuzzer, Metamorphic (M4), Adversarial, Holdouts |
-| **INV-2** | **Strict `dev_test` vs. `prod` Lane Isolation:** Non-owners (`admin`, `collaborator`, `reviewer`) can never register `prod` bindings, mint `prod` leases, or execute `prod` broker actions. | Unit, Property Fuzzer, Adversarial, Holdouts |
+| **INV-2** | **Strict `dev_test` vs. `prod` Lane Isolation:** `prod` access (`live_app_data`) is OFF by default and can only be toggled by an org `owner` for `collaborator`/`admin` (never `reviewer`); non-owners can never register `prod` bindings or mint/execute `delete` on any lane. | Unit, Property Fuzzer, Adversarial, Holdouts |
 | **INV-3** | **`server_management` Is Strictly Owner-Only:** No non-owner role can ever receive, mint, or execute `server_management` scopes on any route or `/mcp`. | Unit, Property Fuzzer, Adversarial, Holdouts |
 | **INV-4** | **Instant Revocation:** Turning a project permission switch OFF, revoking a lease, revoking an invite, or logging out immediately denies subsequent `/api/workspace/*`, `/broker/execute`, and `/mcp` access. | Unit, Property Fuzzer, Metamorphic (M3), Adversarial, Holdouts |
 | **INV-5** | **Zero Raw Secret Leakage:** Raw, URL-encoded (`quote`, `quote_plus`), Base64, and Basic-auth (`:secret`) variants of upstream secrets, session tokens, and lease tokens are scrubbed from all JSON responses, logs, and caught upstream errors. | Unit, Metamorphic (M5), Adversarial, Holdouts |
 | **INV-6** | **Fail-Closed Authorization & Input Validation:** Missing, malformed, unknown, expired, or revoked credentials, malformed `owner/repo` strings, or path-traversal inputs fail closed (`400`/`401`/`403`/`404`). | Unit, Property Fuzzer, Adversarial |
-| **INV-7** | **Role Hierarchy & Reviewer Safeguards:** `owner > admin > collaborator > reviewer`. Only `owner` grants `owner` or touches `prod`; only `owner`/`admin` manage invites, switches, and audits; `reviewer` is strictly read-only on broker writes and cannot `approve_and_merge` PRs (can only `approve_visual` or `request_changes`). | Unit, Property Fuzzer, Adversarial, Holdouts |
+| **INV-7** | **Role Hierarchy & Reviewer Safeguards:** `owner > admin > collaborator > reviewer`. Only `owner` grants `owner`, registers `prod` bindings, or toggles `live_app_data`; only `owner`/`admin` manage invites, dev switches, and audits; `reviewer` is strictly read-only on broker writes, never receives `live_app_data` or `publisher`, and cannot `approve_and_merge` PRs (can only `approve_visual` or `request_changes`). | Unit, Property Fuzzer, Adversarial, Holdouts |
 | **INV-8** | **Pre-Armed Direct Invite Activation:** Creating an invite pre-arms project switches and triggers the GitHub invite hook; claiming via sign-in activates those exact switches, whereas revoking the invite prevents activation. | Unit, Metamorphic (M2), Adversarial, Holdouts |
 | **INV-9** | **Identifier Normalization Invariance:** Handles (`@MayaC`, `mayac`, `  @MayaC `) and repo slugs (`Pukujan/NYC-Map-Agent` vs. `pukujan/nyc-map-agent`) resolve identically across auth, toggles, invites, and `/mcp`. | Metamorphic (M1), Unit |
 | **INV-10** | **Complete Immutable Audit Trail:** Every invite, invite revocation, role/permission change, lease mint/revocation, session revocation, binding change, and broker execution appends an audit entry visible to `owner`/`admin` of that org only. | Unit, Property Fuzzer, Holdouts |
@@ -75,8 +75,8 @@ All endpoints return JSON (`Content-Type: application/json; charset=utf-8`, `Cac
   - `POST /api/workspace/orgs/{org_id}/projects` — (`owner`/`admin`) Registers a repository in the org with optional `dev_workspace_label` and `prod_workspace_label`.
 - **Team Roster, Direct Invites & Role Switches**
   - `GET /api/workspace/orgs/{org_id}/team?repo=owner/name` — Lists members, pending invites, per-project permission switches, and `owner_only_boundaries`.
-  - `PATCH /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/permissions/{handle}` — (`owner`/`admin`) Toggles `dev_ledger_and_test_data`, `publisher`, `working_key_lease`, or `role`.
-  - `POST /api/workspace/orgs/{org_id}/invites` — (`owner`/`admin`) Creates direct invite for `github_handle_or_email` across `repos`, setting `base_role` and starting switches, dispatching GitHub invite hook.
+  - `PATCH /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/permissions/{handle}` — (`owner`/`admin`; `live_app_data` is `owner`-only) Toggles `dev_ledger_and_test_data`, `live_app_data`, `publisher`, `working_key_lease`, or `role`.
+  - `POST /api/workspace/orgs/{org_id}/invites` — (`owner`/`admin`; `live_app_data` is `owner`-only) Creates direct invite for `github_handle_or_email` across `repos`, setting `base_role` and starting switches, dispatching GitHub invite hook.
   - `DELETE /api/workspace/orgs/{org_id}/invites/{invite_id}` — (`owner`/`admin`) Revokes pending invite immediately.
 - **Key Bindings, Scoped Leases & Broker Execution**
   - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/bindings` — Registers server-side secret binding (`lane` = `dev_test` or `prod`; `prod` is owner-only). Never echoes `upstream_secret`.

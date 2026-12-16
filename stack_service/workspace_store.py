@@ -163,6 +163,7 @@ def _schema_sql() -> str:
         handle TEXT NOT NULL,
         role TEXT,
         dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0,
+        live_app_data INTEGER NOT NULL DEFAULT 0,
         publisher INTEGER NOT NULL DEFAULT 0,
         working_key_lease INTEGER NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL,
@@ -178,6 +179,7 @@ def _schema_sql() -> str:
         repos_json TEXT NOT NULL,
         base_role TEXT NOT NULL,
         dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0,
+        live_app_data INTEGER NOT NULL DEFAULT 0,
         publisher INTEGER NOT NULL DEFAULT 0,
         working_key_lease INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
@@ -302,6 +304,10 @@ class WorkspaceStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_schema_sql())
+            for tbl in ("project_permissions", "invites"):
+                cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if "live_app_data" not in cols:
+                    self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN live_app_data INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
 
     def close(self) -> None:
@@ -531,6 +537,7 @@ class WorkspaceStore:
                     "permissions": {
                         "acs_studio_kit": False,
                         "dev_ledger_and_test_data": False,
+                        "live_app_data": False,
                         "publisher": False,
                         "working_key_lease": False,
                         "prod_data": False,
@@ -552,6 +559,7 @@ class WorkspaceStore:
                     "permissions": {
                         "acs_studio_kit": False,
                         "dev_ledger_and_test_data": False,
+                        "live_app_data": False,
                         "publisher": False,
                         "working_key_lease": False,
                         "prod_data": False,
@@ -575,6 +583,7 @@ class WorkspaceStore:
             is_owner = effective_role == "owner"
             is_reviewer = effective_role == "reviewer"
             dev_ledger = True if is_owner else bool(perm and perm["dev_ledger_and_test_data"])
+            live_app = True if is_owner else (False if is_reviewer else bool(perm and perm["live_app_data"]))
             publisher = True if is_owner else (False if is_reviewer else bool(perm and perm["publisher"]))
             working_lease = True if is_owner else bool(perm and perm["working_key_lease"])
 
@@ -586,9 +595,10 @@ class WorkspaceStore:
                 "permissions": {
                     "acs_studio_kit": True,
                     "dev_ledger_and_test_data": dev_ledger,
+                    "live_app_data": live_app,
                     "publisher": publisher,
                     "working_key_lease": working_lease,
-                    "prod_data": is_owner,
+                    "prod_data": live_app,
                     "server_management": is_owner,
                 },
             }
@@ -601,6 +611,7 @@ class WorkspaceStore:
         target_handle: str,
         *,
         dev_ledger_and_test_data: bool | None = None,
+        live_app_data: bool | None = None,
         publisher: bool | None = None,
         working_key_lease: bool | None = None,
         role: str | None = None,
@@ -618,6 +629,8 @@ class WorkspaceStore:
             actor_role = actor["base_role"]
             if ROLE_RANK[actor_role] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can update permissions")
+            if live_app_data is not None and actor_role != "owner":
+                raise AuthorizationError("Only an organization owner can change live app data access")
 
             self._require_project(norm_org, norm_repo)
             target = self._require_member(norm_org, norm_target)
@@ -637,32 +650,36 @@ class WorkspaceStore:
 
             cur_role = existing["role"] if existing is not None else None
             cur_dev = bool(existing["dev_ledger_and_test_data"]) if existing is not None else False
+            cur_live = bool(existing["live_app_data"]) if existing is not None else False
             cur_pub = bool(existing["publisher"]) if existing is not None else False
             cur_lease = bool(existing["working_key_lease"]) if existing is not None else False
 
             new_role = role if role is not None else cur_role
             new_dev = bool(dev_ledger_and_test_data) if dev_ledger_and_test_data is not None else cur_dev
+            new_live = bool(live_app_data) if live_app_data is not None else cur_live
             new_pub = bool(publisher) if publisher is not None else cur_pub
             new_lease = bool(working_key_lease) if working_key_lease is not None else cur_lease
 
             effective_role = "owner" if target_base_role == "owner" else (new_role or target_base_role)
             if effective_role == "reviewer":
                 new_pub = False
+                new_live = False
 
             ts = self.now()
             self._conn.execute(
                 """
                 INSERT INTO project_permissions (
-                    org_id, repo, handle, role, dev_ledger_and_test_data, publisher, working_key_lease, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    org_id, repo, handle, role, dev_ledger_and_test_data, live_app_data, publisher, working_key_lease, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(org_id, repo, handle) DO UPDATE SET
                     role = excluded.role,
                     dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
+                    live_app_data = excluded.live_app_data,
                     publisher = excluded.publisher,
                     working_key_lease = excluded.working_key_lease,
                     updated_at = excluded.updated_at
                 """,
-                (norm_org, norm_repo, norm_target, new_role, int(new_dev), int(new_pub), int(new_lease), ts),
+                (norm_org, norm_repo, norm_target, new_role, int(new_dev), int(new_live), int(new_pub), int(new_lease), ts),
             )
             self._audit(
                 norm_org,
@@ -672,6 +689,7 @@ class WorkspaceStore:
                 {
                     "role": effective_role,
                     "dev_ledger_and_test_data": new_dev,
+                    "live_app_data": new_live,
                     "publisher": new_pub,
                     "working_key_lease": new_lease,
                 },
@@ -743,6 +761,7 @@ class WorkspaceStore:
                         "repos": repos,
                         "base_role": inv["base_role"],
                         "dev_ledger_and_test_data": bool(inv["dev_ledger_and_test_data"]),
+                        "live_app_data": bool(inv["live_app_data"]),
                         "publisher": bool(inv["publisher"]),
                         "working_key_lease": bool(inv["working_key_lease"]),
                         "github_dispatched": bool(inv["github_dispatched"]),
@@ -755,7 +774,7 @@ class WorkspaceStore:
             "filter_repo": norm_repo,
             "members": member_rows,
             "pending_invites": pending_invites,
-            "owner_only_boundaries": ["server_management", "prod_data", "root_keys"],
+            "owner_only_boundaries": ["server_management", "prod_delete", "prod_bindings", "root_keys"],
         }
 
     # ------------------------------------------------------------------
@@ -771,6 +790,7 @@ class WorkspaceStore:
         *,
         base_role: str = "collaborator",
         dev_ledger_and_test_data: bool = False,
+        live_app_data: bool = False,
         publisher: bool = False,
         working_key_lease: bool = False,
         github_inviter: Callable[[str, str], bool] | None = None,
@@ -786,11 +806,14 @@ class WorkspaceStore:
         norm_repos = sorted({normalize_repo(r) for r in repos})
         if base_role == "reviewer":
             publisher = False
+            live_app_data = False
 
         with self._lock:
             actor = self._require_member(norm_org, norm_actor)
             if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can invite teammates")
+            if live_app_data and actor["base_role"] != "owner":
+                raise AuthorizationError("Only an organization owner can grant live app data access")
             for repo in norm_repos:
                 self._require_project(norm_org, repo)
 
@@ -838,9 +861,9 @@ class WorkspaceStore:
                     """
                     INSERT INTO invites (
                         invite_id, org_id, target_kind, target_value, repos_json, base_role,
-                        dev_ledger_and_test_data, publisher, working_key_lease,
+                        dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
                         status, github_dispatched, created_by, created_at, claimed_by, claimed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?, ?)
                     """,
                     (
                         invite_id,
@@ -850,6 +873,7 @@ class WorkspaceStore:
                         json.dumps(norm_repos),
                         base_role,
                         int(bool(dev_ledger_and_test_data)),
+                        int(bool(live_app_data)),
                         int(bool(publisher)),
                         int(bool(working_key_lease)),
                         int(dispatched),
@@ -864,11 +888,12 @@ class WorkspaceStore:
                         self._conn.execute(
                             """
                             INSERT INTO project_permissions (
-                                org_id, repo, handle, role, dev_ledger_and_test_data, publisher, working_key_lease, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                org_id, repo, handle, role, dev_ledger_and_test_data, live_app_data, publisher, working_key_lease, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(org_id, repo, handle) DO UPDATE SET
                                 role = excluded.role,
                                 dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
+                                live_app_data = excluded.live_app_data,
                                 publisher = excluded.publisher,
                                 working_key_lease = excluded.working_key_lease,
                                 updated_at = excluded.updated_at
@@ -879,6 +904,7 @@ class WorkspaceStore:
                                 member_handle,
                                 base_role,
                                 int(bool(dev_ledger_and_test_data)),
+                                int(bool(live_app_data)),
                                 int(bool(publisher)),
                                 int(bool(working_key_lease)),
                                 ts,
@@ -890,9 +916,9 @@ class WorkspaceStore:
                     """
                     INSERT INTO invites (
                         invite_id, org_id, target_kind, target_value, repos_json, base_role,
-                        dev_ledger_and_test_data, publisher, working_key_lease,
+                        dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
                         status, github_dispatched, created_by, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                     """,
                     (
                         invite_id,
@@ -902,6 +928,7 @@ class WorkspaceStore:
                         json.dumps(norm_repos),
                         base_role,
                         int(bool(dev_ledger_and_test_data)),
+                        int(bool(live_app_data)),
                         int(bool(publisher)),
                         int(bool(working_key_lease)),
                         int(dispatched),
@@ -920,6 +947,7 @@ class WorkspaceStore:
                     "invite_id": invite_id,
                     "repos": norm_repos,
                     "base_role": base_role,
+                    "live_app_data": bool(live_app_data),
                     "status": status,
                     "github_dispatched": dispatched,
                 },
@@ -933,6 +961,7 @@ class WorkspaceStore:
             "repos": norm_repos,
             "base_role": base_role,
             "dev_ledger_and_test_data": bool(dev_ledger_and_test_data),
+            "live_app_data": bool(live_app_data),
             "publisher": bool(publisher),
             "working_key_lease": bool(working_key_lease),
             "github_dispatched": dispatched,
@@ -1015,11 +1044,12 @@ class WorkspaceStore:
                     self._conn.execute(
                         """
                         INSERT INTO project_permissions (
-                            org_id, repo, handle, role, dev_ledger_and_test_data, publisher, working_key_lease, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            org_id, repo, handle, role, dev_ledger_and_test_data, live_app_data, publisher, working_key_lease, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(org_id, repo, handle) DO UPDATE SET
                             role = excluded.role,
                             dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
+                            live_app_data = excluded.live_app_data,
                             publisher = excluded.publisher,
                             working_key_lease = excluded.working_key_lease,
                             updated_at = excluded.updated_at
@@ -1030,6 +1060,7 @@ class WorkspaceStore:
                             norm_handle,
                             inv["base_role"],
                             inv["dev_ledger_and_test_data"],
+                            inv["live_app_data"],
                             inv["publisher"],
                             inv["working_key_lease"],
                             ts,

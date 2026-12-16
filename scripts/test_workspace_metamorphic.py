@@ -101,8 +101,8 @@ class WorkspaceMetamorphicTests(unittest.TestCase):
         self.assertEqual(run_order(False), run_order(True))
 
     def test_m3_toggle_path_invariance(self) -> None:
-        """M3: Toggling ON then OFF converges to the exact same denied state as staying OFF."""
-        def setup_state(toggle_roundtrip: bool) -> tuple[dict, bool]:
+        """M3: Toggling dev_test and live_app_data ON then OFF converges to denied state."""
+        def setup_state(toggle_roundtrip: bool) -> tuple[dict, bool, bool]:
             store = WorkspaceStore(":memory:")
             broker = KeyBroker(store, upstream_executor=lambda b, a, p: {"ok": True})
             try:
@@ -111,26 +111,34 @@ class WorkspaceMetamorphicTests(unittest.TestCase):
                 broker.register_binding(
                     "pujan", "studio", "pukujan/app", lane="dev_test", target_ref="dev", upstream_secret="octo_test_ws_m3_secret"
                 )
-                store.create_invite("pujan", "studio", "maya", ["pukujan/app"], dev_ledger_and_test_data=False)
+                broker.register_binding(
+                    "pujan", "studio", "pukujan/app", lane="prod", target_ref="prod", upstream_secret="octo_live_ws_m3_prod_secret"
+                )
+                store.create_invite("pujan", "studio", "maya", ["pukujan/app"], dev_ledger_and_test_data=False, live_app_data=False)
                 sess = store.create_session("maya")
                 if toggle_roundtrip:
                     store.set_project_permissions(
-                        "pujan", "studio", "pukujan/app", "maya", dev_ledger_and_test_data=True, working_key_lease=True
+                        "pujan", "studio", "pukujan/app", "maya", dev_ledger_and_test_data=True, live_app_data=True, working_key_lease=True
                     )
                     store.set_project_permissions(
-                        "pujan", "studio", "pukujan/app", "maya", dev_ledger_and_test_data=False, working_key_lease=False
+                        "pujan", "studio", "pukujan/app", "maya", dev_ledger_and_test_data=False, live_app_data=False, working_key_lease=False
                     )
-                denied = False
+                dev_denied = False
+                prod_denied = False
                 try:
                     broker.execute_brokered(sess["session_token"], "studio", "pukujan/app", lane="dev_test", action="read")
                 except AuthorizationError:
-                    denied = True
-                return store.resolve_effective_access("maya", "pukujan/app", org_id="studio"), denied
+                    dev_denied = True
+                try:
+                    broker.execute_brokered(sess["session_token"], "studio", "pukujan/app", lane="prod", action="write")
+                except AuthorizationError:
+                    prod_denied = True
+                return store.resolve_effective_access("maya", "pukujan/app", org_id="studio"), dev_denied, prod_denied
             finally:
                 store.close()
 
         self.assertEqual(setup_state(False), setup_state(True))
-        self.assertTrue(setup_state(True)[1])
+        self.assertTrue(setup_state(True)[1] and setup_state(True)[2])
 
     def test_m4_multi_org_interleaving_invariance(self) -> None:
         """M4: Heavy mutations in Org A never affect Org B roster, permissions, or decisions."""

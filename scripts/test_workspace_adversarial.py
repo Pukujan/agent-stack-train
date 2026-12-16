@@ -129,15 +129,32 @@ class WorkspaceAdversarialTests(unittest.TestCase):
         with self.assertRaises(AuthorizationError):
             self.store.set_project_permissions("admin_a", "org-a", "a/repo", "owner_a", publisher=False)
 
-        # Neither admin nor collaborator can register prod binding, mint prod lease, or touch server_management
+        # Neither admin nor collaborator can register prod binding, toggle live_app_data, touch server_management, or delete
         with self.assertRaises(AuthorizationError):
             self.broker.register_binding("admin_a", "org-a", "a/repo", lane="prod", target_ref="x", upstream_secret="y")
+        with self.assertRaises(AuthorizationError):
+            self.store.set_project_permissions("admin_a", "org-a", "a/repo", "collab_a", live_app_data=True)
         with self.assertRaises(AuthorizationError):
             self.broker.mint_lease("admin_a", "org-a", "a/repo", lane="prod")
         with self.assertRaises(AuthorizationError):
             self.broker.mint_lease("owner_a", "org-a", "a/repo", lane="server_management")
         with self.assertRaises(AuthorizationError):
             self.broker.mint_lease("collab_a", "org-a", "a/repo", lane="dev_test", scopes=("delete",))
+
+        # Owner can enable live_app_data for collaborator (read+write, zero delete, zero raw secret); reviewer stays blocked
+        self.store.set_project_permissions("owner_a", "org-a", "a/repo", "reviewer_a", live_app_data=True)
+        self.assertFalse(self.store.resolve_effective_access("reviewer_a", "a/repo", org_id="org-a")["permissions"]["live_app_data"])
+        self.store.set_project_permissions("owner_a", "org-a", "a/repo", "collab_a", live_app_data=True)
+        live_lease = self.broker.mint_lease("collab_a", "org-a", "a/repo", lane="prod", scopes=("read", "write"))
+        live_res = self.broker.execute_brokered(live_lease["lease_token"], "org-a", "a/repo", lane="prod", action="write")
+        self.assertNotIn(self.prod_secret, json.dumps(live_res))
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("collab_a", "org-a", "a/repo", lane="prod", scopes=("delete",))
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(live_lease["lease_token"], "org-b", "b/repo", lane="prod", action="read")
+        self.store.set_project_permissions("owner_a", "org-a", "a/repo", "collab_a", live_app_data=False)
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(live_lease["lease_token"], "org-a", "a/repo", lane="prod", action="read")
 
     def test_reviewer_strictly_read_only_and_cannot_merge(self) -> None:
         rev = self.store.create_review_card("collab_a", "org-a", "a/repo", title="UI tweak", harness="Codex", summary="ok")

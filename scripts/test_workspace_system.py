@@ -366,6 +366,7 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
                 elif op == "toggle":
                     is_allowed_actor = expected_members[org_id].get(actor) in {"owner", "admin"}
                     is_target_member = target in expected_members[org_id]
+                    toggle_live = rng.choice([True, False, None])
                     try:
                         store.set_project_permissions(
                             actor,
@@ -373,12 +374,19 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
                             repo,
                             target,
                             dev_ledger_and_test_data=rng.choice([True, False]),
+                            live_app_data=toggle_live,
                             working_key_lease=rng.choice([True, False]),
                             publisher=rng.choice([True, False]),
                         )
                         self.assertTrue(is_allowed_actor and is_target_member)
+                        if toggle_live is not None:
+                            self.assertEqual(expected_members[org_id].get(actor), "owner")
                     except AuthorizationError:
-                        self.assertFalse(is_allowed_actor and is_target_member)
+                        self.assertFalse(
+                            is_allowed_actor
+                            and is_target_member
+                            and (toggle_live is None or expected_members[org_id].get(actor) == "owner")
+                        )
 
                 elif op == "mint_dev":
                     try:
@@ -404,8 +412,16 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
                             self.fail("Owner should always be able to mint dev_test lease")
 
                 elif op == "mint_prod":
-                    # INV-2: non-owners can NEVER mint prod leases
+                    # INV-2: non-owners can NEVER mint delete on prod, and can only mint read/write when live_app_data is ON
+                    acc = store.resolve_effective_access(actor, repo, org_id=org_id)
                     if expected_members[org_id].get(actor) != "owner":
+                        with self.assertRaises(AuthorizationError):
+                            broker.mint_lease(actor, org_id, repo, lane="prod", ttl_seconds=120, scopes=("delete",))
+                    if acc["allowed"] and acc["role"] != "owner" and acc["permissions"]["live_app_data"]:
+                        if org_id == "org-alpha":
+                            p_lease = broker.mint_lease(actor, org_id, repo, lane="prod", ttl_seconds=120, scopes=("read", "write"))
+                            active_leases.append((p_lease["lease_token"], p_lease["lease_id"], org_id, repo, actor))
+                    elif expected_members[org_id].get(actor) != "owner":
                         with self.assertRaises(AuthorizationError):
                             broker.mint_lease(actor, org_id, repo, lane="prod", ttl_seconds=120, scopes=("read",))
 
@@ -450,12 +466,13 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
                     for check_user in actors:
                         acc = store.resolve_effective_access(check_user, check_repo, org_id=check_org)
                         if acc["allowed"]:
-                            # INV-2 & INV-3: prod_data and server_management strictly owner-only
+                            # INV-2 & INV-3: server_management is strictly owner-only; prod_data matches live_app_data
                             is_owner = acc["role"] == "owner"
-                            self.assertEqual(acc["permissions"]["prod_data"], is_owner, f"step {step}")
+                            self.assertEqual(acc["permissions"]["prod_data"], acc["permissions"]["live_app_data"], f"step {step}")
                             self.assertEqual(acc["permissions"]["server_management"], is_owner, f"step {step}")
                             if acc["role"] == "reviewer":
                                 self.assertFalse(acc["permissions"]["publisher"], f"step {step}")
+                                self.assertFalse(acc["permissions"]["live_app_data"], f"step {step}")
         finally:
             store.close()
 

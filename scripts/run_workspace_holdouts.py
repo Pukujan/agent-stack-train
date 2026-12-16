@@ -228,7 +228,7 @@ def run_holdouts() -> dict[str, str]:
             assert any("Per-project Octo ledger locked" in w for w in mcp_out["result"]["structuredContent"]["warnings"])
             results["HLD-W3"] = "PASS"
 
-            # HLD-W4: Two-lane dev_test vs prod & server_management boundary
+            # HLD-W4: Two-lane dev_test vs live_app_data (prod read+write) & server_management boundary
             st, _ = _req(
                 base,
                 "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/leases",
@@ -245,12 +245,29 @@ def run_holdouts() -> dict[str, str]:
                 body={"lane": "server_management", "scopes": ["read"]},
             )
             assert st == 403
+            # Owner grants Jordan live_app_data -> Jordan can read+write prod (no raw secret, no delete), then owner revokes
+            st, _ = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/permissions/jordan-dev",
+                method="PATCH",
+                token=tok_a,
+                body={"live_app_data": True},
+            )
+            assert st == 200
+            st, _ = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/leases",
+                method="POST",
+                token=tok_j,
+                body={"lane": "prod", "scopes": ["delete"]},
+            )
+            assert st == 403
             st, prod_lease = _req(
                 base,
                 "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/leases",
                 method="POST",
-                token=tok_a,
-                body={"lane": "prod", "scopes": ["read"]},
+                token=tok_j,
+                body={"lane": "prod", "scopes": ["read", "write"]},
             )
             assert st == 201
             st, prod_exec = _req(
@@ -258,9 +275,25 @@ def run_holdouts() -> dict[str, str]:
                 "/api/workspace/broker/execute",
                 method="POST",
                 token=prod_lease["lease_token"],
-                body={"org_id": "design-bakery", "repo": "pukujan/nyc-map-agent", "lane": "prod", "action": "read"},
+                body={"org_id": "design-bakery", "repo": "pukujan/nyc-map-agent", "lane": "prod", "action": "write"},
             )
             assert st == 200 and prod_secret not in json.dumps(prod_exec)
+            st, _ = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/permissions/jordan-dev",
+                method="PATCH",
+                token=tok_a,
+                body={"live_app_data": False},
+            )
+            assert st == 200
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=prod_lease["lease_token"],
+                body={"org_id": "design-bakery", "repo": "pukujan/nyc-map-agent", "lane": "prod", "action": "read"},
+            )
+            assert st == 403
             results["HLD-W4"] = "PASS"
 
             # HLD-W5: Non-technical reviewer & superseded decision chain
