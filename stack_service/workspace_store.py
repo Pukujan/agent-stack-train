@@ -37,11 +37,22 @@ _ORG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
+def _has_repo_scope(scopes: str) -> bool:
+    """Return True if an OAuth scope string includes repo or public_repo."""
+    tokens = {part.strip().lower() for part in re.split(r"[\s,]+", scopes or "") if part.strip()}
+    return bool(tokens & {"repo", "public_repo"})
+
+
 class WorkspaceError(Exception):
     """Base error for ACS workspace and key-broker operations."""
 
     status_code = 400
     error_code = "workspace_error"
+
+    def __init__(self, message: str = "", *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        if error_code:
+            self.error_code = error_code
 
 
 class ValidationError(WorkspaceError):
@@ -198,6 +209,8 @@ def _schema_sql() -> str:
         handle TEXT NOT NULL,
         email TEXT,
         default_org_id TEXT,
+        github_access_token TEXT,
+        github_scopes TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
         revoked_at REAL
@@ -303,11 +316,17 @@ class WorkspaceStore:
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA foreign_keys = ON;")
             self._conn.executescript(_schema_sql())
             for tbl in ("project_permissions", "invites"):
                 cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "live_app_data" not in cols:
                     self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN live_app_data INTEGER NOT NULL DEFAULT 0")
+            sess_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "github_access_token" not in sess_cols:
+                self._conn.execute("ALTER TABLE sessions ADD COLUMN github_access_token TEXT")
+            if "github_scopes" not in sess_cols:
+                self._conn.execute("ALTER TABLE sessions ADD COLUMN github_scopes TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
     def close(self) -> None:
@@ -397,6 +416,53 @@ class WorkspaceStore:
             self._audit(norm_org, norm_owner, "org.created", norm_org, {"name": clean_name})
             self._conn.commit()
         return {"org_id": norm_org, "name": clean_name, "owner_handle": norm_owner}
+
+    def update_organization(self, actor_handle: str, org_id: str, *, name: str) -> dict[str, Any]:
+        """Rename an organization (strictly `owner` only)."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValidationError("Organization name is required")
+        with self._lock:
+            org = self._require_org(norm_org)
+            member = self._require_member(norm_org, norm_actor)
+            if member["base_role"] != "owner":
+                raise AuthorizationError("Only an organization owner can rename an organization")
+            self._conn.execute(
+                "UPDATE organizations SET name = ? WHERE org_id = ?",
+                (clean_name, norm_org),
+            )
+            self._audit(norm_org, norm_actor, "org.updated", norm_org, {"name": clean_name})
+            self._conn.commit()
+        return {"org_id": norm_org, "name": clean_name, "owner_handle": org["owner_handle"]}
+
+    def delete_organization(self, actor_handle: str, org_id: str) -> dict[str, Any]:
+        """Delete an organization and all dependent workspace records (`owner` only)."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        with self._lock:
+            self._require_org(norm_org)
+            member = self._require_member(norm_org, norm_actor)
+            if member["base_role"] != "owner":
+                raise AuthorizationError("Only an organization owner can delete an organization")
+            self._conn.execute(
+                "UPDATE sessions SET default_org_id = NULL WHERE default_org_id = ?",
+                (norm_org,),
+            )
+            self._conn.execute("DELETE FROM audit_events WHERE org_id = ?", (norm_org,))
+            self._conn.execute("DELETE FROM organizations WHERE org_id = ?", (norm_org,))
+            self._conn.commit()
+        return {"org_id": norm_org, "deleted": True}
+
+    def require_org_admin(self, actor_handle: str, org_id: str) -> None:
+        """Verify caller is an owner or admin in `org_id`."""
+        norm_org = normalize_org_id(org_id)
+        norm_actor = normalize_handle(actor_handle)
+        with self._lock:
+            member = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[member["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can add projects")
 
     def add_project(
         self,
@@ -998,6 +1064,8 @@ class WorkspaceStore:
         email: str | None = None,
         default_org_id: str | None = None,
         ttl_seconds: int = 86400,
+        github_access_token: str | None = None,
+        github_scopes: str | None = None,
     ) -> dict[str, Any]:
         """Sign a user in, claim any matching pending direct invites, and issue `acs_sess_`."""
         norm_handle = normalize_handle(github_handle)
@@ -1007,6 +1075,13 @@ class WorkspaceStore:
         if ttl_seconds < 1 or ttl_seconds > 604800:
             raise ValidationError("Session TTL out of bounds")
         norm_default_org = normalize_org_id(default_org_id) if default_org_id else None
+        clean_gh_token = (
+            github_access_token.strip()
+            if isinstance(github_access_token, str) and github_access_token.strip()
+            else None
+        )
+        clean_gh_scopes = github_scopes.strip() if isinstance(github_scopes, str) else ""
+        has_repo_access = bool(clean_gh_token and _has_repo_scope(clean_gh_scopes))
 
         raw_token = f"acs_sess_{secrets.token_urlsafe(24)}"
         token_digest = hash_token(raw_token)
@@ -1081,10 +1156,23 @@ class WorkspaceStore:
 
             self._conn.execute(
                 """
-                INSERT INTO sessions (session_id, token_hash, handle, email, default_org_id, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sessions (
+                    session_id, token_hash, handle, email, default_org_id,
+                    github_access_token, github_scopes, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (session_id, token_digest, norm_handle, norm_email, norm_default_org, ts, expires_at),
+                (
+                    session_id,
+                    token_digest,
+                    norm_handle,
+                    norm_email,
+                    norm_default_org,
+                    clean_gh_token,
+                    clean_gh_scopes,
+                    ts,
+                    expires_at,
+                ),
             )
             self._conn.commit()
 
@@ -1095,6 +1183,7 @@ class WorkspaceStore:
             "user": {"handle": norm_handle, "email": norm_email},
             "orgs": orgs,
             "claimed_invites": claimed,
+            "github_repo_access": has_repo_access,
             "expires_at": expires_at,
         }
 
@@ -1118,13 +1207,42 @@ class WorkspaceStore:
             handle = row["handle"]
             email = row["email"]
             default_org = row["default_org_id"]
+            has_repo_access = bool(row["github_access_token"] and _has_repo_scope(row["github_scopes"] or ""))
         return {
             "session_id": row["session_id"],
             "handle": handle,
             "email": email,
             "default_org_id": default_org,
+            "github_repo_access": has_repo_access,
             "orgs": self.list_user_orgs(handle),
         }
+
+    def get_session_github_credentials(self, raw_token: str) -> tuple[str | None, str]:
+        """Return server-side `(github_access_token, github_scopes)` for an active session."""
+        token = (raw_token or "").strip()
+        if not token.startswith("acs_sess_"):
+            raise AuthenticationError("Invalid session token format")
+        digest = hash_token(token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_hash, revoked_at, expires_at, github_access_token, github_scopes FROM sessions WHERE token_hash = ?",
+                (digest,),
+            ).fetchone()
+            if row is None or not hmac.compare_digest(row["token_hash"], digest):
+                raise AuthenticationError("Session not found")
+            if row["revoked_at"] is not None:
+                raise AuthenticationError("Session has been revoked")
+            if self.now() >= float(row["expires_at"]):
+                raise AuthenticationError("Session has expired")
+            return row["github_access_token"], row["github_scopes"] or ""
+
+    def all_session_github_tokens(self) -> tuple[str, ...]:
+        """Collect stored GitHub OAuth tokens so responses/errors can scrub them."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT github_access_token FROM sessions WHERE github_access_token IS NOT NULL"
+            ).fetchall()
+        return tuple(r["github_access_token"] for r in rows if r["github_access_token"])
 
     def revoke_session(self, raw_token: str) -> bool:
         """Immediately revoke a session token across web and `/mcp`."""

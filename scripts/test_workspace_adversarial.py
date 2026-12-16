@@ -275,6 +275,29 @@ class WorkspaceAdversarialTests(unittest.TestCase):
         self.assertNotIn(base64.b64encode(self.dev_secret.encode()).decode(), err_text)
         self.assertNotIn(urllib.parse.quote(self.dev_secret, safe=""), err_text)
 
+    def test_github_oauth_token_scrubbed_on_error(self) -> None:
+        secret_gho = "gho_liveUserOauthSecretDoNotLeak12345"
+        sess = self.store.create_session(
+            "owner_a",
+            github_access_token=secret_gho,
+            github_scopes="read:user repo",
+        )
+
+        def leaking_creator(gh_token: str, name: str, desc: str, private: bool) -> dict:
+            raise ValueError(f"GitHub upstream echoed {gh_token}")
+
+        st, err_body = handle_workspace_http(
+            "POST",
+            "/api/workspace/github/repos",
+            {"Authorization": f"Bearer {sess['session_token']}"},
+            json.dumps({"name": "leak-test", "org_id": "org-a"}),
+            store=self.store,
+            broker=self.broker,
+            github_repo_creator=leaking_creator,
+        )
+        self.assertEqual(st, 400)
+        self.assertNotIn(secret_gho, json.dumps(err_body))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

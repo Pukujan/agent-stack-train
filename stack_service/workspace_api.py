@@ -12,6 +12,7 @@ import hmac
 import http.cookies
 import json
 import os
+import re
 import secrets
 import urllib.error
 import urllib.parse
@@ -21,11 +22,14 @@ from typing import Any, Callable
 from .key_broker import KeyBroker, scrub_secret_variants
 from .workspace_store import (
     AuthenticationError,
+    AuthorizationError,
     NotFoundError,
     ValidationError,
     WorkspaceError,
     WorkspaceStore,
 )
+
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 
 
 def _bearer(headers: Any) -> str:
@@ -90,8 +94,8 @@ def _default_github_oauth_exchange(
     code: str,
     client_id: str,
     client_secret: str,
-) -> tuple[str, str | None] | None:
-    """Exchange a GitHub OAuth code for `(github_login, email)`."""
+) -> tuple[str, str | None, str, str] | None:
+    """Exchange a GitHub OAuth code for `(github_login, email, access_token, scope)`."""
     token_req = urllib.request.Request(
         "https://github.com/login/oauth/access_token",
         data=urllib.parse.urlencode(
@@ -107,6 +111,7 @@ def _default_github_oauth_exchange(
         return None
 
     access_token = str((tok_data or {}).get("access_token") or "").strip()
+    scope_str = str((tok_data or {}).get("scope") or "").strip()
     if not access_token:
         return None
 
@@ -129,7 +134,121 @@ def _default_github_oauth_exchange(
     email = user_data.get("email") if isinstance(user_data, dict) else None
     if not login:
         return None
-    return login, str(email).strip() if isinstance(email, str) and email.strip() else None
+    clean_email = str(email).strip() if isinstance(email, str) and email.strip() else None
+    return login, clean_email, access_token, scope_str
+
+
+def _normalize_github_repo_item(item: dict[str, Any]) -> dict[str, Any]:
+    owner_obj = item.get("owner") if isinstance(item.get("owner"), dict) else {}
+    owner_login = str(owner_obj.get("login") or (item.get("owner") if isinstance(item.get("owner"), str) else "") or "").strip()
+    name = str(item.get("name") or "").strip()
+    full_name = str(item.get("full_name") or (f"{owner_login}/{name}" if owner_login and name else "")).strip()
+    if not owner_login and "/" in full_name:
+        owner_login = full_name.split("/", 1)[0]
+    if not name and "/" in full_name:
+        name = full_name.split("/", 1)[1]
+    return {
+        "full_name": full_name,
+        "name": name,
+        "owner": owner_login,
+        "description": str(item.get("description") or "").strip(),
+        "private": bool(item.get("private", False)),
+        "default_branch": str(item.get("default_branch") or "main").strip() or "main",
+        "html_url": str(item.get("html_url") or "").strip(),
+    }
+
+
+def _github_error_detail(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw else {}
+    except (ValueError, OSError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    errors = data.get("errors")
+    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        first_msg = str(errors[0].get("message") or "").strip()
+        if first_msg:
+            return first_msg
+    return str(data.get("message") or "").strip()
+
+
+def _default_github_list_repos(access_token: str) -> list[dict[str, Any]]:
+    """List repositories accessible to the signed-in GitHub user."""
+    req = urllib.request.Request(
+        "https://api.github.com/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator,organization_member",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "agent-stack-workspace",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise AuthorizationError(
+                "Reconnect GitHub to grant repository access.",
+                error_code="github_reconnect_required",
+            ) from None
+        detail = _github_error_detail(exc)
+        raise ValidationError(detail or f"GitHub could not list repositories ({exc.code}).") from None
+    except (urllib.error.URLError, ValueError, OSError):
+        raise ValidationError("Could not reach GitHub to list repositories. Try again.") from None
+
+    if not isinstance(items, list):
+        return []
+    return [_normalize_github_repo_item(item) for item in items if isinstance(item, dict)]
+
+
+def _default_github_create_repo(
+    access_token: str,
+    name: str,
+    description: str,
+    private: bool,
+) -> dict[str, Any]:
+    """Create a new repository under the signed-in GitHub user's account."""
+    payload = json.dumps(
+        {
+            "name": name,
+            "description": description,
+            "private": bool(private),
+            "auto_init": True,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.github.com/user/repos",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "agent-stack-workspace",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            created = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise AuthorizationError(
+                "Reconnect GitHub to grant repository creation access.",
+                error_code="github_reconnect_required",
+            ) from None
+        detail = _github_error_detail(exc)
+        if "already exists" in detail.lower():
+            raise ValidationError("A repository with that name already exists on GitHub.") from None
+        raise ValidationError(detail or f"GitHub could not create the repository ({exc.code}).") from None
+    except (urllib.error.URLError, ValueError, OSError):
+        raise ValidationError("Could not reach GitHub to create the repository. Try again.") from None
+
+    if not isinstance(created, dict) or not created.get("full_name"):
+        raise ValidationError("GitHub did not return repository details.")
+    return _normalize_github_repo_item(created)
 
 
 def handle_workspace_http_with_headers(
@@ -143,14 +262,16 @@ def handle_workspace_http_with_headers(
     github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
     github_inviter: Callable[[str, str], bool] | None = None,
     github_oauth_config: tuple[str, str] | None = None,
-    github_oauth_exchanger: Callable[[str], tuple[str, str | None] | None] | None = None,
+    github_oauth_exchanger: Callable[[str], tuple[Any, ...] | None] | None = None,
+    github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
+    github_repo_creator: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
 ) -> tuple[int, Any, list[tuple[str, str]]]:
     """Dispatch `/api/workspace/*` and return `(status_code, body, extra_headers)`."""
     split = urllib.parse.urlsplit(raw_path)
     path = urllib.parse.unquote(split.path)
     query = urllib.parse.parse_qs(split.query)
     upper_method = method.upper()
-    upstream_secrets = broker.all_upstream_secrets()
+    upstream_secrets = broker.all_upstream_secrets() + store.all_session_github_tokens()
 
     if github_oauth_config is not None:
         oauth_client_id, oauth_client_secret = github_oauth_config
@@ -187,6 +308,7 @@ def handle_workspace_http_with_headers(
                         {
                             "authenticated": True,
                             "oauth_configured": oauth_configured,
+                            "github_repo_access": bool(sess.get("github_repo_access", False)),
                             "user": {"handle": sess["handle"], "email": sess["email"]},
                             "default_org_id": sess["default_org_id"],
                             "orgs": sess["orgs"],
@@ -206,7 +328,7 @@ def handle_workspace_http_with_headers(
             state = secrets.token_urlsafe(24)
             params: dict[str, str] = {
                 "client_id": oauth_client_id,
-                "scope": "read:user user:email",
+                "scope": "read:user user:email repo",
                 "state": state,
             }
             public_origin = (os.environ.get("ACS_PUBLIC_ORIGIN") or "").strip().rstrip("/")
@@ -243,8 +365,17 @@ def handle_workspace_http_with_headers(
             resolved = exchanger(code)
             if not resolved:
                 raise AuthenticationError("GitHub OAuth code exchange failed")
-            handle, email = resolved
-            sess = store.create_session(handle, email=email)
+            if len(resolved) == 4:
+                handle, email, gh_access_token, gh_scopes = resolved
+            else:
+                handle, email = resolved  # type: ignore[misc]
+                gh_access_token, gh_scopes = None, None
+            sess = store.create_session(
+                handle,
+                email=email,
+                github_access_token=gh_access_token,
+                github_scopes=gh_scopes,
+            )
             return _finish(
                 302,
                 None,
@@ -308,10 +439,69 @@ def handle_workspace_http_with_headers(
                 {
                     "user": {"handle": sess["handle"], "email": sess["email"]},
                     "default_org_id": sess["default_org_id"],
+                    "github_repo_access": bool(sess.get("github_repo_access", False)),
                     "orgs": sess["orgs"],
                     "connected_apps": store.list_connected_apps(sess["handle"]),
                 },
             )
+
+        # 2b. GitHub repository discovery & creation
+        if upper_method == "GET" and parts == ["github", "repos"]:
+            raw_token, sess = _require_session(headers, store)
+            gh_token, _ = store.get_session_github_credentials(raw_token)
+            if github_repo_lister is None and (not gh_token or not sess.get("github_repo_access")):
+                return _finish(200, {"repos": [], "needs_reconnect": True})
+            lister = github_repo_lister or _default_github_list_repos
+            try:
+                repos = lister(gh_token or "")
+            except AuthorizationError as exc:
+                if exc.error_code == "github_reconnect_required":
+                    return _finish(200, {"repos": [], "needs_reconnect": True})
+                raise
+            normalized = [_normalize_github_repo_item(item) for item in repos if isinstance(item, dict)]
+            q = str(query.get("q", [""])[0] or "").strip().lower()
+            if q:
+                normalized = [
+                    r
+                    for r in normalized
+                    if q in r["full_name"].lower() or q in r["description"].lower()
+                ]
+            return _finish(200, {"repos": normalized, "needs_reconnect": False})
+
+        if upper_method == "POST" and parts == ["github", "repos"]:
+            raw_token, sess = _require_session(headers, store)
+            body = _parse_json_body(raw_body)
+            repo_name = str(body.get("name") or "").strip()
+            if not repo_name:
+                raise ValidationError("Repository name is required")
+            if repo_name in {".", ".."} or not _REPO_NAME_RE.match(repo_name):
+                raise ValidationError(
+                    "Repository name may only contain letters, numbers, dots, dashes, and underscores"
+                )
+            description = str(body.get("description") or "").strip()
+            private = bool(body.get("private", True))
+            org_id_opt = str(body.get("org_id") or "").strip()
+            if org_id_opt:
+                store.require_org_admin(sess["handle"], org_id_opt)
+            gh_token, _ = store.get_session_github_credentials(raw_token)
+            if github_repo_creator is None and (not gh_token or not sess.get("github_repo_access")):
+                raise AuthorizationError(
+                    "Reconnect GitHub to create repositories.",
+                    error_code="github_reconnect_required",
+                )
+            creator = github_repo_creator or _default_github_create_repo
+            created = _normalize_github_repo_item(
+                creator(gh_token or "", repo_name, description, private)
+            )
+            if org_id_opt:
+                proj = store.add_project(
+                    sess["handle"],
+                    org_id_opt,
+                    created["full_name"],
+                    description=created["description"],
+                )
+                return _finish(201, {"repo": created, "project": proj})
+            return _finish(201, {"repo": created})
 
         if upper_method == "POST" and parts == ["me", "apps"]:
             _, sess = _require_session(headers, store)
@@ -339,7 +529,7 @@ def handle_workspace_http_with_headers(
             )
             return _finish(200, result)
 
-        # 4. Organization creation
+        # 4. Organization creation, rename & deletion
         if upper_method == "POST" and parts == ["orgs"]:
             _, sess = _require_session(headers, store)
             body = _parse_json_body(raw_body)
@@ -349,6 +539,16 @@ def handle_workspace_http_with_headers(
                 sess["handle"],
             )
             return _finish(201, created)
+
+        if len(parts) == 2 and parts[0] == "orgs":
+            org_id = parts[1]
+            if upper_method == "PATCH":
+                _, sess = _require_session(headers, store)
+                body = _parse_json_body(raw_body)
+                return _finish(200, store.update_organization(sess["handle"], org_id, name=str(body.get("name") or "")))
+            if upper_method == "DELETE":
+                _, sess = _require_session(headers, store)
+                return _finish(200, store.delete_organization(sess["handle"], org_id))
 
         # 5. Organization-scoped routes: /orgs/{org_id}/...
         if len(parts) >= 3 and parts[0] == "orgs":
@@ -536,6 +736,8 @@ def handle_workspace_http(
     broker: KeyBroker,
     github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
     github_inviter: Callable[[str, str], bool] | None = None,
+    github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
+    github_repo_creator: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
 ) -> tuple[int, Any]:
     """Backwards-compatible wrapper returning `(status_code, body)`."""
     status, body, _ = handle_workspace_http_with_headers(
@@ -547,5 +749,7 @@ def handle_workspace_http(
         broker=broker,
         github_user_resolver=github_user_resolver,
         github_inviter=github_inviter,
+        github_repo_lister=github_repo_lister,
+        github_repo_creator=github_repo_creator,
     )
     return status, body

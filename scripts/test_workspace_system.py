@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 from stack_service.key_broker import KeyBroker, scrub_secret_variants  # noqa: E402
 from stack_service.mcp_server import create_http_server  # noqa: E402
+from stack_service.workspace_api import handle_workspace_http  # noqa: E402
 from stack_service.workspace_store import (  # noqa: E402
     AuthenticationError,
     AuthorizationError,
@@ -316,10 +317,12 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(json.loads(txt), {"authenticated": False, "oauth_configured": True})
 
-            # 2. /login redirects to GitHub and sets acs_oauth_state cookie
+            # 2. /login redirects to GitHub with repo scope and sets acs_oauth_state cookie
             st, hdrs, _ = raw_req(f"{base}/api/workspace/login")
             self.assertEqual(st, 302)
-            self.assertIn("github.com/login/oauth/authorize", hdrs.get("Location", ""))
+            loc = hdrs.get("Location", "")
+            self.assertIn("github.com/login/oauth/authorize", loc)
+            self.assertIn("repo", loc)
             state_cookie = hdrs.get("Set-Cookie", "").split(";", 1)[0]
             self.assertTrue(state_cookie.startswith("acs_oauth_state="))
             state_val = state_cookie.split("=", 1)[1]
@@ -365,6 +368,212 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_github_repo_picker_creator_and_org_management(self) -> None:
+        """Verify legacy DB migration, GitHub repo list/create endpoints, and owner-only org rename/delete."""
+        import sqlite3
+        import tempfile
+
+        # 1. Verify legacy SQLite sessions schema migrates cleanly without dropping rows
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(db_file)
+            conn.executescript(
+                """
+                CREATE TABLE organizations (org_id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_handle TEXT NOT NULL, created_at REAL NOT NULL);
+                CREATE TABLE org_members (org_id TEXT NOT NULL, handle TEXT NOT NULL, email TEXT, base_role TEXT NOT NULL, joined_at REAL NOT NULL, PRIMARY KEY (org_id, handle));
+                CREATE TABLE projects (org_id TEXT NOT NULL, repo TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', dev_workspace_label TEXT NOT NULL DEFAULT '', prod_workspace_label TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, PRIMARY KEY (org_id, repo));
+                CREATE TABLE project_permissions (org_id TEXT NOT NULL, repo TEXT NOT NULL, handle TEXT NOT NULL, role TEXT, dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0, publisher INTEGER NOT NULL DEFAULT 0, working_key_lease INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, PRIMARY KEY (org_id, repo, handle));
+                CREATE TABLE invites (invite_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, target_kind TEXT NOT NULL, target_value TEXT NOT NULL, repos_json TEXT NOT NULL, base_role TEXT NOT NULL, dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0, publisher INTEGER NOT NULL DEFAULT 0, working_key_lease INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, github_dispatched INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL, created_at REAL NOT NULL, claimed_by TEXT, claimed_at REAL, revoked_at REAL);
+                CREATE TABLE sessions (session_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, handle TEXT NOT NULL, email TEXT, default_org_id TEXT, created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            migrated_store = WorkspaceStore(db_file)
+            try:
+                old_sess = migrated_store.create_session("legacyuser")
+                self.assertFalse(old_sess["github_repo_access"])
+                resolved = migrated_store.resolve_session(old_sess["session_token"])
+                self.assertFalse(resolved["github_repo_access"])
+                # Legacy session without repo scope asks UI to reconnect rather than failing
+                st, body = handle_workspace_http(
+                    "GET",
+                    "/api/workspace/github/repos",
+                    {"Authorization": f"Bearer {old_sess['session_token']}"},
+                    b"",
+                    store=migrated_store,
+                    broker=KeyBroker(migrated_store),
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(body["needs_reconnect"])
+                self.assertEqual(body["repos"], [])
+            finally:
+                migrated_store.close()
+
+        # 2. 4-tuple OAuth exchange stores GitHub token server-side & never exposes it
+        secret_gho = "gho_superSecretOauthTokenValue999"
+        creator_calls: list[tuple[str, str, str, bool]] = []
+
+        def fake_lister(gh_token: str) -> list[dict]:
+            self.assertEqual(gh_token, secret_gho)
+            return [
+                {"full_name": "pukujan/design-bakery", "name": "design-bakery", "owner": {"login": "pukujan"}, "description": "Studio site", "private": True, "default_branch": "main"},
+                {"full_name": "pukujan/acs-demo", "name": "acs-demo", "owner": {"login": "pukujan"}, "description": "Coordinator playground", "private": False, "default_branch": "main"},
+            ]
+
+        def fake_creator(gh_token: str, name: str, desc: str, private: bool) -> dict:
+            creator_calls.append((gh_token, name, desc, private))
+            return {
+                "full_name": f"pukujan/{name}",
+                "name": name,
+                "owner": {"login": "pukujan"},
+                "description": desc,
+                "private": private,
+                "default_branch": "main",
+                "html_url": f"https://github.com/pukujan/{name}",
+            }
+
+        gh_sess = self.store.create_session(
+            "pukujan",
+            email="pujan@example.com",
+            github_access_token=secret_gho,
+            github_scopes="read:user user:email repo",
+        )
+        self.assertTrue(gh_sess["github_repo_access"])
+        self.assertNotIn(secret_gho, json.dumps(gh_sess))
+        tok = gh_sess["session_token"]
+
+        st, me_body = handle_workspace_http(
+            "GET",
+            "/api/workspace/me",
+            {"Authorization": f"Bearer {tok}"},
+            b"",
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(me_body["github_repo_access"])
+        self.assertNotIn(secret_gho, json.dumps(me_body))
+
+        # List & search filter
+        st, repos_body = handle_workspace_http(
+            "GET",
+            "/api/workspace/github/repos?q=bakery",
+            {"Authorization": f"Bearer {tok}"},
+            b"",
+            store=self.store,
+            broker=self.broker,
+            github_repo_lister=fake_lister,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(repos_body["needs_reconnect"])
+        self.assertEqual([r["full_name"] for r in repos_body["repos"]], ["pukujan/design-bakery"])
+
+        # Create org, create repo on GitHub & attach to org in one call
+        st, _ = handle_workspace_http(
+            "POST",
+            "/api/workspace/orgs",
+            {"Authorization": f"Bearer {tok}"},
+            json.dumps({"org_id": "design-bakeru", "name": "design bakeru"}),
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 201)
+
+        # Bad repo name fails validation before creator runs
+        st, err_body = handle_workspace_http(
+            "POST",
+            "/api/workspace/github/repos",
+            {"Authorization": f"Bearer {tok}"},
+            json.dumps({"name": "bad repo/name!", "org_id": "design-bakeru"}),
+            store=self.store,
+            broker=self.broker,
+            github_repo_creator=fake_creator,
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(len(creator_calls), 0)
+
+        # Invite a collaborator and confirm collaborator cannot create repo for org (blocked before GitHub API call)
+        self.store.add_project("pukujan", "design-bakeru", "pukujan/seed-repo")
+        self.store.create_invite("pukujan", "design-bakeru", "collab_x", ["pukujan/seed-repo"], base_role="collaborator")
+        collab_sess = self.store.create_session(
+            "collab_x",
+            github_access_token="gho_collabToken1234567890",
+            github_scopes="read:user repo",
+        )
+        st, _ = handle_workspace_http(
+            "POST",
+            "/api/workspace/github/repos",
+            {"Authorization": f"Bearer {collab_sess['session_token']}"},
+            json.dumps({"name": "unauth-repo", "org_id": "design-bakeru"}),
+            store=self.store,
+            broker=self.broker,
+            github_repo_creator=fake_creator,
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(len(creator_calls), 0)
+
+        # Owner creates GitHub repo + auto-connects to org
+        st, created_body = handle_workspace_http(
+            "POST",
+            "/api/workspace/github/repos",
+            {"Authorization": f"Bearer {tok}"},
+            json.dumps({"name": "fresh-app", "description": "Created in ACS", "private": True, "org_id": "design-bakeru"}),
+            store=self.store,
+            broker=self.broker,
+            github_repo_creator=fake_creator,
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(created_body["repo"]["full_name"], "pukujan/fresh-app")
+        self.assertEqual(created_body["project"]["repo"], "pukujan/fresh-app")
+        self.assertEqual(len(creator_calls), 1)
+        self.assertNotIn(secret_gho, json.dumps(created_body))
+
+        # Owner-only org rename & delete
+        st, _ = handle_workspace_http(
+            "PATCH",
+            "/api/workspace/orgs/design-bakeru",
+            {"Authorization": f"Bearer {collab_sess['session_token']}"},
+            json.dumps({"name": "Hijacked"}),
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 403)
+
+        st, ren_body = handle_workspace_http(
+            "PATCH",
+            "/api/workspace/orgs/design-bakeru",
+            {"Authorization": f"Bearer {tok}"},
+            json.dumps({"name": "Design Bakery"}),
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(ren_body["name"], "Design Bakery")
+
+        st, _ = handle_workspace_http(
+            "DELETE",
+            "/api/workspace/orgs/design-bakeru",
+            {"Authorization": f"Bearer {collab_sess['session_token']}"},
+            b"",
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 403)
+
+        st, del_body = handle_workspace_http(
+            "DELETE",
+            "/api/workspace/orgs/design-bakeru",
+            {"Authorization": f"Bearer {tok}"},
+            b"",
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(del_body["deleted"])
+        self.assertEqual(self.store.list_user_orgs("pukujan"), [])
 
     def test_250_step_property_state_machine_fuzzer(self) -> None:
         """Randomized 250-step state-machine check enforcing INV-1..INV-10 at every step."""
