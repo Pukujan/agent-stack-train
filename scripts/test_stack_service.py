@@ -576,6 +576,7 @@ class StackServiceTests(unittest.TestCase):
                 gh_token="gho_fake_user_token",
                 repo="Pukujan/agent-stack-train",
             )
+            self.assertEqual(headers["User-Agent"], "agent-stack-mcp")
             self.assertEqual(headers["X-GitHub-Token"], "gho_fake_user_token")
             self.assertEqual(headers["X-GitHub-Repo"], "Pukujan/agent-stack-train")
             self.assertEqual(headers["X-Octo-Key"], "octo_live_ws_proj_abc")
