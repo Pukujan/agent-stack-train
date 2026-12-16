@@ -468,7 +468,9 @@ def create_http_server(
     github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
     github_inviter: Callable[[str, str], bool] | None = None,
     github_oauth_config: tuple[str, str] | None = None,
-    github_oauth_exchanger: Callable[[str], tuple[str, str | None] | None] | None = None,
+    github_oauth_exchanger: Callable[[str], tuple[Any, ...] | None] | None = None,
+    github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
+    github_repo_creator: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     """Create the HTTP MCP + workspace + healthcheck server without blocking."""
     if auth_token == "":
@@ -547,6 +549,8 @@ def create_http_server(
                 github_inviter=github_inviter,
                 github_oauth_config=github_oauth_config,
                 github_oauth_exchanger=github_oauth_exchanger,
+                github_repo_lister=github_repo_lister,
+                github_repo_creator=github_repo_creator,
             )
             self._send_json(status, payload, extra_headers=extra_headers)
             return True
