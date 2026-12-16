@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import stack_mcp_connect  # noqa: E402
+from scripts import stack_mcp_connect, sync_github_event_to_octo  # noqa: E402
 from stack_service import TOOL_NAMES  # noqa: E402
 from stack_service.cli import main as cli_main  # noqa: E402
 from stack_service.mcp_server import (  # noqa: E402
@@ -611,6 +611,90 @@ class StackServiceTests(unittest.TestCase):
             self.assertEqual(out["harness_access"]["studio_kit"], "unlocked")
             self.assertEqual(out["harness_access"]["octo_ledger"], "unlocked")
             self.assertTrue(any("dev_memory query skipped" in w for w in out["warnings"]))
+
+    def test_record_decision_surfaces_possible_superseded_decisions(self) -> None:
+        fake_octo = _FakeOctoClient()
+        dry = stack_record_decision(
+            {
+                "decision_key": "dec-new-2026",
+                "title": "Clean local machines on push",
+                "summary": "Keep local folders disposable.",
+                "apply": False,
+            },
+            octo_client=fake_octo,
+        )
+        self.assertFalse(dry["applied"])
+        self.assertEqual(dry["possible_superseded_decisions"][0]["title"], "decision/disposable-local")
+        self.assertIn("possible earlier decision", dry["plain_summary"])
+
+    def test_sync_github_event_issue_and_merged_pr_payloads(self) -> None:
+        self.assertEqual(stack_mcp_connect.DEFAULT_MCP_URL, "https://acs.design-bakery.com/mcp")
+
+        issue_plan = sync_github_event_to_octo.build_sync_payload(
+            "issues",
+            {
+                "action": "opened",
+                "repository": {"full_name": "Pukujan/acs-constellation"},
+                "issue": {
+                    "number": 1,
+                    "title": "Launch new ACS homepage",
+                    "state": "open",
+                    "html_url": "https://github.com/Pukujan/acs-constellation/issues/1",
+                    "body": "Build the new public homepage.",
+                    "user": {"login": "Pukujan"},
+                    "labels": [{"name": "goal"}],
+                },
+            },
+        )
+        assert issue_plan is not None
+        self.assertEqual(issue_plan["doc_title"], "issue/Pukujan/acs-constellation#1")
+        self.assertEqual(issue_plan["graph_nodes"][0]["type"], "OpenTask")
+
+        unmerged = sync_github_event_to_octo.build_sync_payload(
+            "pull_request",
+            {
+                "action": "closed",
+                "repository": {"full_name": "Pukujan/acs-constellation"},
+                "pull_request": {"number": 5, "merged": False, "title": "Draft"},
+            },
+        )
+        self.assertIsNone(unmerged)
+
+        merged_payload = {
+            "action": "closed",
+            "repository": {"full_name": "Pukujan/acs-constellation"},
+            "pull_request": {
+                "number": 7,
+                "merged": True,
+                "title": "Replace constellation page",
+                "html_url": "https://github.com/Pukujan/acs-constellation/pull/7",
+                "merged_at": "2026-12-16T01:00:00Z",
+                "user": {"login": "Pukujan"},
+                "body": "Closes #2, Refs #1\nSupersedes: old-constellation-design",
+            },
+        }
+        pr_plan = sync_github_event_to_octo.build_sync_payload("pull_request", merged_payload)
+        assert pr_plan is not None
+        self.assertEqual(pr_plan["doc_title"], "decision/Pukujan/acs-constellation#pr-7")
+        edge_types = {e["type"] for e in pr_plan["graph_edges"]}
+        self.assertEqual(edge_types, {"AFFECTS", "SUPERSEDES"})
+
+        fake_octo = _FakeOctoClient()
+        synced = sync_github_event_to_octo.sync_event("pull_request", merged_payload, octo_client=fake_octo)
+        self.assertTrue(synced["synced"])
+        self.assertEqual(synced["edges"], 3)
+
+        old_stack_key = os.environ.pop("OCTO_STACK_WS_KEY", None)
+        old_ws_key = os.environ.pop("OCTO_WS_KEY", None)
+        try:
+            skipped = sync_github_event_to_octo.sync_event("pull_request", merged_payload)
+            self.assertFalse(skipped["synced"])
+            self.assertTrue(skipped["skipped"])
+        finally:
+            if old_stack_key is not None:
+                os.environ["OCTO_STACK_WS_KEY"] = old_stack_key
+            if old_ws_key is not None:
+                os.environ["OCTO_WS_KEY"] = old_ws_key
 
 
 if __name__ == "__main__":

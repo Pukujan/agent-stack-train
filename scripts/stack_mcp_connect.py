@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-DEFAULT_MCP_URL = "https://stack-mcp.design-bakery.com/mcp"
+DEFAULT_MCP_URL = "https://acs.design-bakery.com/mcp"
 _REPO_URL_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 
 

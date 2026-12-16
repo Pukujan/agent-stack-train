@@ -1,0 +1,56 @@
+name: Octo Event Sync (Reusable)
+
+# Reusable workflow called by repositories on issue events and merged pull
+# requests so GitHub stays aligned with Octo search and decision-ripple graph.
+
+on:
+  workflow_call:
+    inputs:
+      collection:
+        type: string
+        required: false
+        default: dev_memory
+      namespace:
+        type: string
+        required: false
+        default: dev_decisions
+      stack_ref:
+        type: string
+        required: false
+        default: main
+    secrets:
+      OCTO_STACK_WS_KEY:
+        required: false
+      OCTO_WS_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-event:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out agent-stack-train sync helper
+        uses: actions/checkout@v4
+        with:
+          repository: Pukujan/agent-stack-train
+          ref: ${{ inputs.stack_ref }}
+          path: .agent-stack-sync
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync GitHub event to Octo
+        env:
+          OCTO_STACK_WS_KEY: ${{ secrets.OCTO_STACK_WS_KEY }}
+          OCTO_WS_KEY: ${{ secrets.OCTO_WS_KEY }}
+        run: |
+          python .agent-stack-sync/scripts/sync_github_event_to_octo.py \
+            --event "${{ github.event_name }}" \
+            --event-path "${{ github.event_path }}" \
+            --collection "${{ inputs.collection }}" \
+            --namespace "${{ inputs.namespace }}"

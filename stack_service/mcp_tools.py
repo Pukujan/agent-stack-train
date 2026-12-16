@@ -756,6 +756,7 @@ def stack_record_decision(
     collection = str(args.get("collection") or "dev_memory").strip() or "dev_memory"
     namespace = str(args.get("namespace") or "dev_decisions").strip() or "dev_decisions"
     apply = bool(args.get("apply", False))
+    check_supersedes = bool(args.get("check_supersedes", True))
 
     if not decision_key or not title or not summary:
         raise ValueError("`decision_key`, `title`, and `summary` are required")
@@ -838,21 +839,86 @@ def stack_record_decision(
         "graph": {"nodes": nodes, "edges": edges},
     }
 
-    if not apply:
-        return {
-            "applied": False,
-            "mode": "dry_run",
-            "plan": plan,
-            "plain_summary": (
-                f"Ready to record decision '{decision_key}' in Octo '{collection}' and link "
-                f"{len(affected_tasks)} open task(s) in '{namespace}'. Re-run with apply=true to persist."
-            ),
-        }
-
     access_ctx = access if isinstance(access, dict) else {}
     octo_key_override = str(access_ctx.get("octo_key") or "").strip() or None
     allow_server_octo = bool(access_ctx.get("allow_server_octo", True))
     github_token = str(access_ctx.get("github_token") or "").strip() or None
+
+    def _find_possible_superseded(resolved_client: Any, resolved_ws: str) -> list[dict[str, Any]]:
+        if supersedes_key or not check_supersedes or resolved_client is None or not resolved_ws:
+            return []
+        try:
+            q_res = resolved_client.request(
+                "POST",
+                "/rag/query",
+                body={
+                    "workspaceId": resolved_ws,
+                    "query": f"{title} {summary}".strip(),
+                    "filter": {"collection": collection},
+                    "limit": 3,
+                },
+            )
+        except Exception:
+            return []
+        if q_res.status != 200 or not isinstance(q_res.data, dict):
+            return []
+        target_doc = f"decision/{decision_key}"
+        candidates: list[dict[str, Any]] = []
+        for match in q_res.data.get("matches") or []:
+            if not isinstance(match, dict):
+                continue
+            meta = match.get("metadata") if isinstance(match.get("metadata"), dict) else {}
+            doc_title = str(match.get("title") or meta.get("title") or "")
+            if doc_title == target_doc:
+                continue
+            candidates.append(
+                {
+                    "document_id": str(match.get("documentId") or match.get("id") or ""),
+                    "title": doc_title,
+                    "score": match.get("score"),
+                }
+            )
+        return candidates
+
+    if not apply:
+        possible_superseded: list[dict[str, Any]] = []
+        should_check = (
+            not supersedes_key
+            and check_supersedes
+            and (
+                octo_client is not None
+                or access is not None
+                or bool(os.environ.get("OCTO_STACK_WS_KEY") or os.environ.get("OCTO_WS_KEY"))
+            )
+        )
+        if should_check:
+            dry_client, dry_ws, _ = _resolve_octo_client(
+                octo_client,
+                octo_key_override=octo_key_override,
+                allow_server_octo=allow_server_octo,
+            )
+            if dry_client is not None and dry_ws:
+                possible_superseded = _find_possible_superseded(dry_client, dry_ws)
+
+        supersede_note = (
+            f" Found {len(possible_superseded)} possible earlier decision(s) to check for supersession."
+            if possible_superseded
+            else ""
+        )
+        dry_secrets = tuple(s for s in (octo_key_override or "", github_token or "") if s)
+        return redact_secrets(
+            {
+                "applied": False,
+                "mode": "dry_run",
+                "plan": plan,
+                "possible_superseded_decisions": possible_superseded,
+                "plain_summary": (
+                    f"Ready to record decision '{decision_key}' in Octo '{collection}' and link "
+                    f"{len(affected_tasks)} open task(s) in '{namespace}'.{supersede_note} Re-run with apply=true to persist."
+                ),
+            },
+            dry_secrets,
+        )
 
     client, ws_id, note = _resolve_octo_client(
         octo_client,
@@ -861,6 +927,8 @@ def stack_record_decision(
     )
     if client is None or not ws_id:
         raise RuntimeError(f"Cannot record decision: Octo unavailable ({note})")
+
+    possible_superseded = _find_possible_superseded(client, ws_id)
 
     doc_res = client.request(
         "POST",
@@ -896,6 +964,7 @@ def stack_record_decision(
             "document_id": doc_id,
             "decision_key": decision_key,
             "affected_task_keys": [t["key"] for t in affected_tasks],
+            "possible_superseded_decisions": possible_superseded,
             "plain_summary": (
                 f"Recorded decision '{decision_key}' in '{collection}' and linked {len(affected_tasks)} "
                 f"task(s) in '{namespace}'."
@@ -1050,6 +1119,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "collection": {"type": "string", "default": "dev_memory"},
                 "namespace": {"type": "string", "default": "dev_decisions"},
+                "check_supersedes": {"type": "boolean", "default": True},
                 "apply": {"type": "boolean", "default": False},
             },
         },

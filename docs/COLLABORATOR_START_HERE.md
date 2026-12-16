@@ -6,7 +6,7 @@ Starting or resuming work on a project takes **two steps**—no settings menus, 
 
 ## 1. Accept the GitHub Invite (ACS + Studio Kit Auto-Connect)
 
-Once the owner adds you as a collaborator on GitHub and you open the repository in your AI app (Antigravity, Claude Code, Codex, Cursor, or another client), the repo's built-in config automatically connects using your normal GitHub sign-in (`gh auth login`).
+Once the owner adds you as a collaborator on GitHub and you open the repository in your AI app (Antigravity, Claude Code, Codex, Cursor, or another client), the repo's built-in config automatically connects to `https://acs.design-bakery.com/mcp` using your normal GitHub sign-in (`gh auth login`).
 
 You immediately get:
 - **ACS workflows:** active tasks, visual review cards, plain failure explanations, and safe cleanup rules.
@@ -26,7 +26,7 @@ Publishing live stories and site updates through **Command Center** is locked by
 
 1. **Ask in plain English** to start or resume a GitHub issue—your AI automatically pulls the issue, current decisions, and Studio Kit guidance.
 2. **Propose changes on a feature branch** (never push directly to `main`), attach screenshots when UI changes, and open a pull request with a clear visual summary card.
-3. **Once approved and merged**, GitHub closes the linked issue and your server updates the live app automatically.
+3. **Once approved and merged**, GitHub closes the linked issue, automatically saves the merged summary and decision links into Octo, and your server updates the live app automatically. When wrapping up a long planning or research chat, confirm the AI's short summary so any superseded decisions are recorded cleanly too.
 
 | Studio Surface | Who Gets It | How It Unlocks |
 | --- | --- | --- |

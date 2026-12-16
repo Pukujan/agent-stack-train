@@ -17,4 +17,5 @@ These rules apply everywhere in this repository. Each component folder has its o
 - **Pull requests only.** Nothing is pushed to `main` directly. The `gates` check must pass.
 - **The old repositories are frozen.** Don't open pull requests there. Adopters still pinned to them keep those pins until they move (step 5 of #21); a change that has to reach them sooner needs the owner's direction.
 - **License.** Everything here is FSL-1.1-ALv2. Don't add a per-folder license.
+- **End-of-session decision capture.** At the end of a long research or planning session where real decisions were made, offer a short one-click summary (checking Octo for any older decision it supersedes) rather than prompting on every commit.
 - **Secrets.** Never commit a credential. CI scans the tracked tree.
