@@ -1,4 +1,10 @@
 {
+  "mcpServers": {
+    "studio-harness": {
+      "command": "python3",
+      "args": ["scripts/stack_mcp_connect.py"]
+    }
+  },
   "hooks": {
     "SessionStart": [
       {

@@ -18,6 +18,8 @@ import json
 import os
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
@@ -30,6 +32,7 @@ from ._paths import (
     repo_root,
     validate_octo_script,
 )
+from .studio_kit import match_studio_kit_rules
 
 # Transient runner/network patterns for ``stack_explain_failure``.
 _TRANSIENT_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -63,6 +66,9 @@ def redact_secrets(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
         "OCTO_STACK_WS_KEY",
         "OCTO_WS_KEY",
         "AGENT_STACK_MCP_TOKEN",
+        "COMMAND_CENTER_PUBLISH_TOKEN",
+        "COMMAND_CENTER_PUBLISH_TOKENS",
+        "PUBLISH_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
     ):
@@ -75,6 +81,7 @@ def redact_secrets(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
         for secret in candidates:
             masked = masked.replace(secret, "[REDACTED]")
         masked = re.sub(r"\bocto_(?:live|test)_ws_[A-Za-z0-9_-]{8,}\b", "[REDACTED_OCTO_KEY]", masked)
+        masked = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b", "[REDACTED_GH_TOKEN]", masked)
         masked = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/-]{12,}=*", r"\1[REDACTED]", masked)
         return masked
     if isinstance(value, list):
@@ -130,10 +137,34 @@ def _run_gh_json(args: list[str], *, input_data: dict[str, Any] | None = None) -
         return True, {"raw": proc.stdout.strip()}, ""
 
 
+def _fetch_github_api_json(path: str, token: str) -> tuple[bool, Any, str]:
+    """Fetch JSON from GitHub REST API using a caller's token (never logged)."""
+    clean_path = path.lstrip("/")
+    req = urllib.request.Request(
+        f"https://api.github.com/{clean_path}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "agent-stack-mcp",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+            return True, json.loads(raw) if raw.strip() else {}, ""
+    except urllib.error.HTTPError as exc:
+        return False, None, redact_secrets(f"GitHub API returned {exc.code}", (token,))
+    except Exception as exc:
+        return False, None, redact_secrets(f"GitHub request failed: {exc}", (token,))
+
+
 def _resolve_octo_client(
     octo_client: Any | None = None,
     *,
     env_file: Path | None = None,
+    octo_key_override: str | None = None,
+    allow_server_octo: bool = True,
 ) -> tuple[Any | None, str | None, str | None]:
     """Return ``(client, workspace_id, note)`` without failing if offline."""
     if octo_client is not None:
@@ -147,16 +178,28 @@ def _resolve_octo_client(
 
     root = repo_root()
     mod = load_module("validate_octo_live", validate_octo_script(root))
-    try:
-        base, key = mod.load_env_config(env_file)
-    except RuntimeError as exc:
-        return None, None, str(exc)
 
-    client = mod.OctoClient(key, base=base, timeout=15)
+    override_key = (octo_key_override or "").strip()
+    if override_key:
+        base = os.environ.get("OCTO_URL") or mod.DEFAULT_BASE
+        client = mod.OctoClient(override_key, base=base, timeout=15)
+    elif not allow_server_octo:
+        return (
+            None,
+            None,
+            "Per-project Octo ledger locked: add the project's OCTO_WS_KEY from the owner to .env",
+        )
+    else:
+        try:
+            base, key = mod.load_env_config(env_file)
+        except RuntimeError as exc:
+            return None, None, str(exc)
+        client = mod.OctoClient(key, base=base, timeout=15)
+
     try:
         caps = client.request("GET", "/capabilities")
     except RuntimeError as exc:
-        return None, None, str(exc)
+        return None, None, redact_secrets(str(exc), (override_key,))
     if caps.status != 200 or not isinstance(caps.data, dict):
         return None, None, f"Octo capabilities check returned {caps.status}"
     ws_id = str((caps.data.get("token") or {}).get("workspaceId") or "")
@@ -188,11 +231,20 @@ def stack_start_task(
     *,
     octo_client: Any | None = None,
     gh_runner: Callable[..., tuple[bool, Any, str]] | None = None,
+    access: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a compact (<1,200-token) context pack for starting a task."""
     repo = str(args.get("repo") or "").strip()
     if not repo:
         raise ValueError("`repo` (owner/name) is required")
+
+    access_ctx = access if isinstance(access, dict) else {}
+    role = str(access_ctx.get("role") or "owner")
+    octo_key_override = str(access_ctx.get("octo_key") or "").strip() or None
+    allow_server_octo = bool(access_ctx.get("allow_server_octo", True))
+    github_token = str(access_ctx.get("github_token") or "").strip() or None
+    publish_unlocked = bool(access_ctx.get("publish_unlocked", role in {"owner", "local"}))
+    studio_kit_dir = access_ctx.get("studio_kit_dir")
 
     issue_number_raw = args.get("issue_number")
     issue_number = int(issue_number_raw) if issue_number_raw is not None else None
@@ -208,7 +260,10 @@ def stack_start_task(
     run_gh = gh_runner or _run_gh_json
 
     if issue_number is not None:
-        ok, data, err = run_gh(["api", f"repos/{repo}/issues/{issue_number}"])
+        if gh_runner is None and github_token:
+            ok, data, err = _fetch_github_api_json(f"repos/{repo}/issues/{issue_number}", github_token)
+        else:
+            ok, data, err = run_gh(["api", f"repos/{repo}/issues/{issue_number}"])
         if ok and isinstance(data, dict):
             github_connected = True
             labels = [
@@ -232,7 +287,11 @@ def stack_start_task(
     if not query:
         query = f"active decisions and constraints for {repo}"
 
-    client, ws_id, octo_note = _resolve_octo_client(octo_client)
+    client, ws_id, octo_note = _resolve_octo_client(
+        octo_client,
+        octo_key_override=octo_key_override,
+        allow_server_octo=allow_server_octo,
+    )
     decisions: list[dict[str, Any]] = []
     affected_tasks: list[dict[str, Any]] = []
     octo_connected = False
@@ -297,6 +356,8 @@ def stack_start_task(
     elif octo_note:
         warnings.append(f"Octo memory offline: {octo_note}")
 
+    studio_kit = match_studio_kit_rules(query, base_dir=studio_kit_dir)
+
     result: dict[str, Any] = {
         "repo": repo,
         "issue": issue_summary,
@@ -304,6 +365,22 @@ def stack_start_task(
         "graph_namespace": graph_namespace,
         "decisions": decisions,
         "affected_tasks": affected_tasks,
+        "studio_kit": studio_kit,
+        "harness_access": {
+            "role": role,
+            "acs": "unlocked",
+            "studio_kit": "unlocked" if studio_kit["available"] else "unavailable",
+            "octo_ledger": (
+                "unlocked"
+                if octo_connected
+                else "locked (add project OCTO_WS_KEY from owner to .env)"
+            ),
+            "publishing": (
+                "unlocked"
+                if publish_unlocked
+                else "locked (separate per-project publisher token required)"
+            ),
+        },
         "octo_connected": octo_connected,
         "github_connected": github_connected,
         "warnings": warnings,
@@ -312,7 +389,11 @@ def stack_start_task(
     # Deterministically trim to stay within ``max_tokens``.
     max_bytes = max_tokens * 4
     while len(json.dumps(result).encode("utf-8")) > max_bytes:
-        if len(result["decisions"]) > 1:
+        if result["studio_kit"]["matched_rules"]:
+            result["studio_kit"]["matched_rules"].pop()
+        elif len(result["studio_kit"]["resources"]) > 1:
+            result["studio_kit"]["resources"].pop()
+        elif len(result["decisions"]) > 1:
             result["decisions"].pop()
         elif len(result["affected_tasks"]) > 1:
             result["affected_tasks"].pop()
@@ -342,7 +423,7 @@ def stack_start_task(
             },
         )
     result["trace_sent"] = trace_sent
-    secret_hint = (getattr(client, "key", ""),)
+    secret_hint = tuple(s for s in (getattr(client, "key", ""), octo_key_override or "", github_token or "") if s)
     return redact_secrets(result, secret_hint)
 
 
@@ -351,6 +432,7 @@ def stack_file_goal(
     *,
     octo_client: Any | None = None,
     gh_runner: Callable[..., tuple[bool, Any, str]] | None = None,
+    access: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Plan or file a parent goal issue, linked child sub-issues, and milestone."""
     repo = str(args.get("repo") or "").strip()
@@ -450,8 +532,15 @@ def stack_file_goal(
         )
 
     octo_doc_id: str | None = None
+    access_ctx = access if isinstance(access, dict) else {}
+    octo_key_override = str(access_ctx.get("octo_key") or "").strip() or None
+    allow_server_octo = bool(access_ctx.get("allow_server_octo", True))
     if mirror_to_octo:
-        client, ws_id, note = _resolve_octo_client(octo_client)
+        client, ws_id, note = _resolve_octo_client(
+            octo_client,
+            octo_key_override=octo_key_override,
+            allow_server_octo=allow_server_octo,
+        )
         if client is not None and ws_id:
             text_lines = [f"Goal #{parent_number}: {goal_title}", "", goal_body, "", "Sub-issues:"]
             text_lines.extend(f"- #{c['number']}: {c['title']}" for c in created_children)
@@ -646,6 +735,7 @@ def stack_record_decision(
     args: dict[str, Any],
     *,
     octo_client: Any | None = None,
+    access: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a project decision in Octo ``dev_memory`` and decision-ripple graph."""
     decision_key = str(args.get("decision_key") or "").strip()
@@ -749,7 +839,16 @@ def stack_record_decision(
             ),
         }
 
-    client, ws_id, note = _resolve_octo_client(octo_client)
+    access_ctx = access if isinstance(access, dict) else {}
+    octo_key_override = str(access_ctx.get("octo_key") or "").strip() or None
+    allow_server_octo = bool(access_ctx.get("allow_server_octo", True))
+    github_token = str(access_ctx.get("github_token") or "").strip() or None
+
+    client, ws_id, note = _resolve_octo_client(
+        octo_client,
+        octo_key_override=octo_key_override,
+        allow_server_octo=allow_server_octo,
+    )
     if client is None or not ws_id:
         raise RuntimeError(f"Cannot record decision: Octo unavailable ({note})")
 
@@ -776,6 +875,7 @@ def stack_record_decision(
         "stack_record_decision",
         {"decision_key": decision_key, "collection": collection, "namespace": namespace, "tasks": len(affected_tasks)},
     )
+    secret_hint = tuple(s for s in (getattr(client, "key", ""), octo_key_override or "", github_token or "") if s)
     return redact_secrets(
         {
             "applied": True,
@@ -791,7 +891,7 @@ def stack_record_decision(
                 f"task(s) in '{namespace}'."
             ),
         },
-        (getattr(client, "key", ""),),
+        secret_hint,
     )
 
 

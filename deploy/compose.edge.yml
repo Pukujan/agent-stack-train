@@ -6,6 +6,12 @@
 
 services:
   agent-stack-mcp:
+    environment:
+      STUDIO_KIT_DIR: /studio-kit
+      AGENT_STACK_ALLOWED_OWNERS: ${AGENT_STACK_ALLOWED_OWNERS:-Pukujan,pukujan-lab-2}
+      COMMAND_CENTER_PUBLISH_TOKENS: ${COMMAND_CENTER_PUBLISH_TOKENS:-}
+    volumes:
+      - ${STUDIO_KIT_HOST_PATH:-/home/ubuntu/apps/studio-kit}:/studio-kit:ro
     networks:
       - edge
 
