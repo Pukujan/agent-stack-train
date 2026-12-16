@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -19,9 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts import stack_mcp_connect  # noqa: E402
 from stack_service import TOOL_NAMES  # noqa: E402
 from stack_service.cli import main as cli_main  # noqa: E402
 from stack_service.mcp_server import (  # noqa: E402
+    RequestAccess,
     create_http_server,
     handle_rpc_message,
     serve_stdio,
@@ -35,6 +38,11 @@ from stack_service.mcp_tools import (  # noqa: E402
     stack_prepare_pr,
     stack_record_decision,
     stack_start_task,
+)
+from stack_service.studio_kit import (  # noqa: E402
+    list_studio_kit_resources,
+    match_studio_kit_rules,
+    read_studio_kit_resource,
 )
 
 
@@ -356,10 +364,14 @@ class StackServiceTests(unittest.TestCase):
             rc_budget = cli_main(["budget", "local", tmp])
             self.assertEqual(rc_budget, 0)
 
-    def test_redact_secrets_scrubs_octo_patterns(self) -> None:
-        raw = {"msg": "failed using octo_live_ws_abcdef1234567890"}
+    def test_redact_secrets_scrubs_octo_and_github_patterns(self) -> None:
+        raw = {
+            "msg": "failed using octo_live_ws_abcdef1234567890",
+            "gh": "token=ghp_1234567890abcdef123456",
+        }
         cleaned = redact_secrets(raw)
         self.assertEqual(cleaned["msg"], "failed using [REDACTED_OCTO_KEY]")
+        self.assertEqual(cleaned["gh"], "token=[REDACTED_GH_TOKEN]")
 
     def test_unknown_tool_returns_jsonrpc_error(self) -> None:
         resp = handle_rpc_message(
@@ -367,6 +379,207 @@ class StackServiceTests(unittest.TestCase):
         )
         assert resp is not None
         self.assertIn("error", resp)
+
+    @staticmethod
+    def _write_fake_studio_kit(root: Path) -> Path:
+        (root / "ux").mkdir(parents=True, exist_ok=True)
+        (root / "content").mkdir(parents=True, exist_ok=True)
+        (root / "shared" / "brands").mkdir(parents=True, exist_ok=True)
+        (root / "ux" / "SKILL.md").write_text("# UX Skill\nKeep primary actions thumb-first.\n", encoding="utf-8")
+        (root / "ux" / "rules.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "rules": [
+                        {
+                            "id": "explain-before-doing",
+                            "category": "copy",
+                            "instead": "Show the primary button immediately instead of long setup copy.",
+                        },
+                        {
+                            "id": "eyebrows",
+                            "category": "copy",
+                            "instead": "Show only the title without small-caps eyebrow labels.",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / "ux" / "patterns.json").write_text("{}", encoding="utf-8")
+        (root / "ux" / "screens.json").write_text("{}", encoding="utf-8")
+        (root / "content" / "SKILL.md").write_text("# Content Skill\n", encoding="utf-8")
+        (root / "shared" / "brands" / "registry.json").write_text('{"brands": []}', encoding="utf-8")
+        return root
+
+    def test_studio_kit_resources_traversal_block_and_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_dir = self._write_fake_studio_kit(Path(tmp))
+            resources = list_studio_kit_resources(kit_dir)
+            uris = {r["uri"] for r in resources}
+            self.assertIn("studio-kit://ux/skill", uris)
+            self.assertIn("studio-kit://ux/rules", uris)
+            self.assertIn("studio-kit://brands/registry.json", uris)
+
+            skill = read_studio_kit_resource("studio-kit://ux/skill", kit_dir)
+            self.assertIn("thumb-first", skill["text"])
+
+            with self.assertRaises(ValueError):
+                read_studio_kit_resource("studio-kit://brands/../../etc/passwd", kit_dir)
+
+            rpc_bad = handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "resources/read",
+                    "params": {"uri": "studio-kit://brands/../ux/rules.json"},
+                },
+                access=RequestAccess(role="collaborator", studio_kit_dir=kit_dir),
+            )
+            assert rpc_bad is not None
+            self.assertEqual(rpc_bad["error"]["code"], -32602)
+
+            matched = match_studio_kit_rules("primary button layout", base_dir=kit_dir)
+            self.assertTrue(matched["available"])
+            self.assertEqual(matched["matched_rules"][0]["id"], "explain-before-doing")
+
+            out = stack_start_task(
+                {"repo": "Pukujan/agent-stack-train", "query": "primary button", "max_tokens": 350},
+                access={"role": "collaborator", "allow_server_octo": False, "studio_kit_dir": str(kit_dir)},
+            )
+            self.assertTrue(out["within_budget"])
+            self.assertEqual(out["harness_access"]["acs"], "unlocked")
+            self.assertEqual(out["harness_access"]["studio_kit"], "unlocked")
+            self.assertTrue(out["harness_access"]["octo_ledger"].startswith("locked"))
+            self.assertTrue(out["harness_access"]["publishing"].startswith("locked"))
+
+    def test_http_collaborator_auto_connect_and_pillar_isolation(self) -> None:
+        def fake_gh_verify(token: str, repo: str, owners: frozenset[str]) -> tuple[bool, str | None]:
+            owner = repo.split("/", 1)[0].lower()
+            if owner not in owners:
+                return False, None
+            if token == "gho_collab_write_123456":
+                return True, "alice"
+            return False, None  # e.g., non-collaborator with only pull access on public repo
+
+        def fake_octo_verify(octo_key: str) -> bool:
+            return octo_key == "octo_live_ws_project_valid_999"
+
+        old_server_octo = os.environ.get("OCTO_STACK_WS_KEY")
+        os.environ["OCTO_STACK_WS_KEY"] = "octo_live_ws_owner_brain_never_share"
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_dir = self._write_fake_studio_kit(Path(tmp))
+            server = create_http_server(
+                "127.0.0.1",
+                0,
+                auth_token="owner-secret-token",
+                github_verifier=fake_gh_verify,
+                octo_verifier=fake_octo_verify,
+                publish_tokens={"Pukujan/agent-stack-train": "pub-secret-42"},
+                studio_kit_dir=kit_dir,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def post_mcp(headers: dict[str, str], payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/mcp",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", **headers},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+                # 1. Non-collaborator (pull-only) -> 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    post_mcp(
+                        {"X-GitHub-Token": "gho_stranger_pull_only", "X-GitHub-Repo": "Pukujan/agent-stack-train"},
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                    )
+                self.assertEqual(ctx.exception.code, 401)
+
+                # 2. Invited collaborator auto-connects -> ACS + Studio Kit unlocked; Octo isolated (locked); Publishing locked
+                st, res_list = post_mcp(
+                    {"X-GitHub-Token": "gho_collab_write_123456", "X-GitHub-Repo": "Pukujan/agent-stack-train"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
+                )
+                self.assertEqual(st, 200)
+                self.assertGreaterEqual(len(res_list["result"]["resources"]), 5)
+
+                st_task, res_task = post_mcp(
+                    {"X-GitHub-Token": "gho_collab_write_123456", "X-GitHub-Repo": "Pukujan/agent-stack-train"},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "stack_start_task", "arguments": {"repo": "Pukujan/agent-stack-train"}},
+                    },
+                )
+                self.assertEqual(st_task, 200)
+                structured = res_task["result"]["structuredContent"]
+                self.assertEqual(structured["harness_access"]["role"], "collaborator")
+                self.assertEqual(structured["harness_access"]["acs"], "unlocked")
+                self.assertEqual(structured["harness_access"]["studio_kit"], "unlocked")
+                self.assertTrue(structured["harness_access"]["octo_ledger"].startswith("locked"))
+                self.assertTrue(structured["harness_access"]["publishing"].startswith("locked"))
+                self.assertNotIn("octo_live_ws_owner_brain_never_share", json.dumps(res_task))
+                self.assertNotIn("gho_collab_write_123456", json.dumps(res_task))
+
+                # 3. Direct project Octo key auth + valid publishing token unlocks publishing
+                st_pub, res_pub = post_mcp(
+                    {
+                        "X-GitHub-Repo": "Pukujan/agent-stack-train",
+                        "X-Octo-Key": "octo_live_ws_project_valid_999",
+                        "X-Publish-Token": "pub-secret-42",
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "stack_start_task", "arguments": {"repo": "Pukujan/agent-stack-train"}},
+                    },
+                )
+                self.assertEqual(st_pub, 200)
+                pub_access = res_pub["result"]["structuredContent"]["harness_access"]
+                self.assertEqual(pub_access["publishing"], "unlocked")
+                self.assertNotIn("octo_live_ws_project_valid_999", json.dumps(res_pub))
+                self.assertNotIn("pub-secret-42", json.dumps(res_pub))
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+                if old_server_octo is None:
+                    os.environ.pop("OCTO_STACK_WS_KEY", None)
+                else:
+                    os.environ["OCTO_STACK_WS_KEY"] = old_server_octo
+
+    def test_zero_settings_bridge_headers_and_repo_detection(self) -> None:
+        self.assertEqual(
+            stack_mcp_connect.normalize_github_repo("git@github.com:Pukujan/agent-stack-train.git"),
+            "Pukujan/agent-stack-train",
+        )
+        self.assertEqual(
+            stack_mcp_connect.normalize_github_repo("https://github.com/pukujan-lab-2/studio-kit.git"),
+            "pukujan-lab-2/studio-kit",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / ".env").write_text(
+                "OCTO_WS_KEY=octo_live_ws_proj_abc\nCOMMAND_CENTER_PUBLISH_TOKEN=pub-proj-xyz\n",
+                encoding="utf-8",
+            )
+            headers = stack_mcp_connect.build_headers(
+                tmp_path,
+                env={},
+                gh_token="gho_fake_user_token",
+                repo="Pukujan/agent-stack-train",
+            )
+            self.assertEqual(headers["X-GitHub-Token"], "gho_fake_user_token")
+            self.assertEqual(headers["X-GitHub-Repo"], "Pukujan/agent-stack-train")
+            self.assertEqual(headers["X-Octo-Key"], "octo_live_ws_proj_abc")
+            self.assertEqual(headers["X-Publish-Token"], "pub-proj-xyz")
 
 
 if __name__ == "__main__":
