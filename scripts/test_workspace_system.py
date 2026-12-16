@@ -649,6 +649,52 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
                         action="read",
                         payload={"path": "/rag/query", "body": {"filter": {"collection": "dev_memory"}}},
                     )
+
+                # Optional upstream_url: blank stays "", bare host normalizes to /api and passes into executor
+                blank_res = mbroker.register_binding(
+                    "owner1",
+                    "mig-org",
+                    "owner1/app",
+                    lane="dev_test",
+                    target_ref="hosted-default",
+                    upstream_secret="octo_live_ws_mig_12345",
+                    allowed_actions=("read",),
+                    allowed_collections=["dev_memory"],
+                    upstream_url="   ",
+                )
+                self.assertEqual(blank_res["upstream_url"], "")
+                seen_urls: list[str] = []
+                url_broker = KeyBroker(
+                    mstore,
+                    upstream_executor=lambda b, a, p: seen_urls.append(b["upstream_url"]) or {"ok": True},
+                )
+                custom_res = url_broker.register_binding(
+                    "owner1",
+                    "mig-org",
+                    "owner1/app",
+                    lane="dev_test",
+                    target_ref="self-hosted",
+                    upstream_secret="octo_live_ws_mig_12345",
+                    allowed_actions=("read",),
+                    allowed_collections=["dev_memory"],
+                    upstream_url="https://octo.example.com/",
+                )
+                self.assertEqual(custom_res["upstream_url"], "https://octo.example.com/api")
+                self.assertEqual(
+                    url_broker.list_bindings("owner1", "mig-org", "owner1/app")[0]["upstream_url"],
+                    "https://octo.example.com/api",
+                )
+                c_lease = url_broker.mint_lease(
+                    "owner1", "mig-org", "owner1/app", scopes=("read",), collections="dev_memory"
+                )
+                url_broker.execute_brokered(
+                    c_lease["lease_token"],
+                    "mig-org",
+                    "owner1/app",
+                    action="read",
+                    payload={"path": "/capabilities"},
+                )
+                self.assertEqual(seen_urls, ["https://octo.example.com/api"])
             finally:
                 mstore.close()
 

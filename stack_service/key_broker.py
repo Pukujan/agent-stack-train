@@ -12,10 +12,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +45,56 @@ _UNSCOPED_DOC_ID_RE = re.compile(r"^/(?:api/)?rag/documents/([^/?#]+)")
 _METADATA_SAFE_PATHS = frozenset(
     {"/capabilities", "/api/capabilities", "/health", "/api/health", "/workspaces", "/api/workspaces"}
 )
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Block loopback, private, link-local, multicast, reserved, and CGNAT/Tailscale IPs."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    ):
+        return True
+    return isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET
+
+
+def normalize_upstream_url(raw: str | None) -> str:
+    """Validate and normalize an optional custom HTTPS Octo server base URL."""
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme.lower() != "https":
+        raise ValidationError("Custom Octo server address must start with https://")
+    if parsed.username or parsed.password:
+        raise ValidationError("Custom Octo server address must not include embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise ValidationError("Custom Octo server address must not include a query string or fragment")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValidationError("Custom Octo server address must include a host name")
+    if host == "localhost" or any(host.endswith(suffix) for suffix in (".localhost", ".local", ".internal", ".ts.net")):
+        raise ValidationError("Custom Octo server address cannot point to a local or internal host")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and _is_blocked_ip(ip_obj):
+        raise ValidationError("Custom Octo server address cannot point to a private or restricted IP")
+
+    raw_path = parsed.path or ""
+    if ".." in raw_path or "\\" in raw_path:
+        raise ValidationError("Custom Octo server address contains an invalid path")
+    clean_path = raw_path.rstrip("/") or "/api"
+    netloc = host if parsed.port is None else (f"[{host}]:{parsed.port}" if ":" in host else f"{host}:{parsed.port}")
+    return urllib.parse.urlunsplit(("https", netloc, clean_path, "", ""))
 
 
 def normalize_collection_patterns(
@@ -238,7 +290,22 @@ def _default_upstream_executor(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Forward an authorized broker call to Octo's capabilities/RAG/relay endpoint."""
-    octo_base = (os.environ.get("OCTO_URL") or "https://octodb.design-bakery.com/api").rstrip("/")
+    custom_url = (binding.get("upstream_url") or "").strip()
+    if custom_url:
+        custom_url = normalize_upstream_url(custom_url)
+        parsed_custom = urllib.parse.urlsplit(custom_url)
+        port = parsed_custom.port or 443
+        try:
+            addr_info = socket.getaddrinfo(parsed_custom.hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValidationError(f"Could not resolve custom Octo host: {exc}") from None
+        for info in addr_info:
+            ip_str = str(info[4][0]).split("%", 1)[0]
+            if _is_blocked_ip(ipaddress.ip_address(ip_str)):
+                raise ValidationError("Custom Octo server resolved to a private or restricted network address")
+        octo_base = custom_url.rstrip("/")
+    else:
+        octo_base = (os.environ.get("OCTO_URL") or "https://octodb.design-bakery.com/api").rstrip("/")
     path = (payload.get("path") or "/capabilities").strip()
     if not path.startswith("/"):
         path = "/" + path
@@ -328,6 +395,7 @@ class KeyBroker:
         upstream_secret: str,
         allowed_actions: Sequence[str] = ("read", "write", "edit"),
         allowed_collections: Sequence[str] | str | None = ("*",),
+        upstream_url: str | None = None,
     ) -> dict[str, Any]:
         """Register or replace an upstream key binding for a project's `dev_test` or `prod` lane."""
         norm_actor = normalize_handle(actor_handle)
@@ -343,6 +411,7 @@ class KeyBroker:
         if not actions:
             raise ValidationError("At least one valid action is required")
         norm_collections = normalize_collection_patterns(allowed_collections, default_all=True)
+        norm_upstream_url = normalize_upstream_url(upstream_url)
 
         with self._store._lock:  # noqa: SLF001
             self._store._require_project(norm_org, norm_repo)  # noqa: SLF001
@@ -361,14 +430,15 @@ class KeyBroker:
                 """
                 INSERT INTO key_bindings (
                     binding_id, org_id, repo, lane, target_ref, secret_ciphertext,
-                    secret_fingerprint, allowed_actions_json, allowed_collections_json, created_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    secret_fingerprint, allowed_actions_json, allowed_collections_json, upstream_url, created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(org_id, repo, lane) DO UPDATE SET
                     target_ref = excluded.target_ref,
                     secret_ciphertext = excluded.secret_ciphertext,
                     secret_fingerprint = excluded.secret_fingerprint,
                     allowed_actions_json = excluded.allowed_actions_json,
                     allowed_collections_json = excluded.allowed_collections_json,
+                    upstream_url = excluded.upstream_url,
                     created_by = excluded.created_by,
                     created_at = excluded.created_at
                 """,
@@ -382,6 +452,7 @@ class KeyBroker:
                     fingerprint,
                     json.dumps(actions),
                     json.dumps(norm_collections),
+                    norm_upstream_url,
                     norm_actor,
                     ts,
                 ),
@@ -396,11 +467,12 @@ class KeyBroker:
                     "fingerprint": fingerprint,
                     "actions": actions,
                     "collections": norm_collections,
+                    "upstream_url": norm_upstream_url,
                 },
             )
             self._store._conn.commit()  # noqa: SLF001
             saved = self._store._conn.execute(  # noqa: SLF001
-                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, allowed_collections_json, created_at FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
+                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, allowed_collections_json, upstream_url, created_at FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
                 (norm_org, norm_repo, lane),
             ).fetchone()
 
@@ -413,6 +485,7 @@ class KeyBroker:
             "secret_fingerprint": saved["secret_fingerprint"],
             "allowed_actions": json.loads(saved["allowed_actions_json"]),
             "allowed_collections": json.loads(saved["allowed_collections_json"]),
+            "upstream_url": saved["upstream_url"],
             "created_at": saved["created_at"],
         }
 
@@ -427,7 +500,7 @@ class KeyBroker:
             if not access["allowed"]:
                 raise AuthorizationError("Caller has no access to this project")
             rows = self._store._conn.execute(  # noqa: SLF001
-                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, allowed_collections_json, created_at FROM key_bindings WHERE org_id = ? AND repo = ? ORDER BY lane ASC",
+                "SELECT binding_id, org_id, repo, lane, target_ref, secret_fingerprint, allowed_actions_json, allowed_collections_json, upstream_url, created_at FROM key_bindings WHERE org_id = ? AND repo = ? ORDER BY lane ASC",
                 (norm_org, norm_repo),
             ).fetchall()
         out: list[dict[str, Any]] = []
@@ -444,6 +517,7 @@ class KeyBroker:
                     "secret_fingerprint": r["secret_fingerprint"],
                     "allowed_actions": json.loads(r["allowed_actions_json"]),
                     "allowed_collections": json.loads(r["allowed_collections_json"]),
+                    "upstream_url": r["upstream_url"],
                     "created_at": r["created_at"],
                 }
             )
@@ -697,6 +771,7 @@ class KeyBroker:
                 "target_ref": binding["target_ref"],
                 "upstream_secret": binding["secret_ciphertext"],
                 "allowed_collections": binding_cols,
+                "upstream_url": binding["upstream_url"],
             }
             all_secrets = all_secrets + (binding["secret_ciphertext"],)
 

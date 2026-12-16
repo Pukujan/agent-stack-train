@@ -646,6 +646,7 @@ def handle_workspace_http_with_headers(
                         upstream_secret=str(body.get("upstream_secret") or ""),
                         allowed_actions=actions,
                         allowed_collections=allowed_collections,
+                        upstream_url=str(body.get("upstream_url") or ""),
                     )
                     return _finish(201, saved)
 

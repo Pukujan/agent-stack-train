@@ -440,6 +440,44 @@ class WorkspaceAdversarialTests(unittest.TestCase):
                     payload={"path": bad_subpath},
                 )
 
+    def test_custom_octo_upstream_url_ssrf_blocked(self) -> None:
+        bad_urls = (
+            "http://octo.example.com/api",
+            "https://127.0.0.1/api",
+            "https://[::1]/api",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/api",
+            "https://192.168.1.10/api",
+            "https://100.118.248.35/api",
+            "https://localhost/api",
+            "https://api.localhost/api",
+            "https://printer.local/api",
+            "https://octo-vps.tail7065c3.ts.net/api",
+            "https://user:pass@octo.example.com/api",
+            "https://octo.example.com/api?foo=bar",
+            "https://octo.example.com/api#frag",
+            "https://octo.example.com/../etc/passwd",
+        )
+        for bad_url in bad_urls:
+            st, body = handle_workspace_http(
+                "POST",
+                "/api/workspace/orgs/org-a/projects/a/repo/bindings",
+                {"Authorization": f"Bearer {self.owner_a_tok}"},
+                json.dumps(
+                    {
+                        "lane": "dev_test",
+                        "target_ref": "ssrf-probe",
+                        "upstream_secret": "octo_live_ws_ssrf_12345",
+                        "allowed_actions": ["read"],
+                        "allowed_collections": ["dev_memory"],
+                        "upstream_url": bad_url,
+                    }
+                ),
+                store=self.store,
+                broker=self.broker,
+            )
+            self.assertEqual(st, 400, f"Should reject SSRF URL {bad_url}, got {st}: {body}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

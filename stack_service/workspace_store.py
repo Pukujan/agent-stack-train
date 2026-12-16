@@ -226,6 +226,7 @@ def _schema_sql() -> str:
         secret_fingerprint TEXT NOT NULL,
         allowed_actions_json TEXT NOT NULL,
         allowed_collections_json TEXT NOT NULL DEFAULT '["*"]',
+        upstream_url TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL,
         created_at REAL NOT NULL,
         UNIQUE (org_id, repo, lane),
@@ -332,6 +333,8 @@ class WorkspaceStore:
             bind_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(key_bindings)").fetchall()}
             if "allowed_collections_json" not in bind_cols:
                 self._conn.execute("ALTER TABLE key_bindings ADD COLUMN allowed_collections_json TEXT NOT NULL DEFAULT '[\"*\"]'")
+            if "upstream_url" not in bind_cols:
+                self._conn.execute("ALTER TABLE key_bindings ADD COLUMN upstream_url TEXT NOT NULL DEFAULT ''")
             lease_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(key_leases)").fetchall()}
             if "collections_json" not in lease_cols:
                 self._conn.execute("ALTER TABLE key_leases ADD COLUMN collections_json TEXT NOT NULL DEFAULT '[\"*\"]'")
