@@ -1,11 +1,12 @@
 # Edge network attachment for Cloudflare tunnel ingress on the VPS.
 # Pass both compose files in Komodo (file_paths = ["compose.yml", "compose.edge.yml"])
 # and set AGENT_STACK_EDGE_NETWORK in the server-side env file.
+# This is a single-container stateless service, so attach only to the existing
+# external edge network instead of allocating an unused default bridge subnet.
 
 services:
   agent-stack-mcp:
     networks:
-      - default
       - edge
 
 networks:
