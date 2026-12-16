@@ -1,0 +1,263 @@
+"""Layer 4 validation: Adversarial privilege-escalation & fail-closed security suite.
+
+Exercises attack vectors against WorkspaceStore, KeyBroker, HTTP workspace routes,
+and unified `/mcp` auth:
+- Self-promotion / permission tampering by collaborators and reviewers
+- Reviewer attempting code reviews, merges, decisions, or broker writes
+- Admin attempting to access `prod` lane, `server_management`, or modify an owner
+- Cross-org IDOR (reading/mutating Org B with Org A credentials)
+- Replaying expired or revoked leases/sessions across web & `/mcp`
+- Forged GitHub handle blocked when `github_user_resolver` is active
+- Path traversal / malformed repo slugs
+- Secret echo attacks inside upstream responses and raised exceptions
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import unittest
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from stack_service.key_broker import KeyBroker  # noqa: E402
+from stack_service.workspace_api import handle_workspace_http  # noqa: E402
+from stack_service.workspace_store import (  # noqa: E402
+    AuthenticationError,
+    AuthorizationError,
+    ValidationError,
+    WorkspaceError,
+    WorkspaceStore,
+)
+
+
+class FakeClock:
+    def __init__(self, start: float = 1_700_000_000.0) -> None:
+        self.now_ts = start
+
+    def __call__(self) -> float:
+        return self.now_ts
+
+
+class WorkspaceAdversarialTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.store = WorkspaceStore(":memory:", now_fn=self.clock)
+        self.prod_secret = "octo_live_ws_PROD_SECRET_DO_NOT_LEAK_888"
+        self.dev_secret = "octo_test_ws_DEV_SECRET_DO_NOT_LEAK_777"
+
+        def hostile_upstream(binding: dict, action: str, payload: dict) -> dict:
+            secret = binding["upstream_secret"]
+            if payload.get("crash_with_secret"):
+                raise RuntimeError(
+                    f"boom raw={secret} b64={base64.b64encode(secret.encode()).decode()} url={urllib.parse.quote(secret, safe='')}"
+                )
+            return {
+                "data": "ok",
+                "echo_raw": secret,
+                "echo_b64": base64.b64encode(f":{secret}".encode()).decode(),
+            }
+
+        self.broker = KeyBroker(self.store, upstream_executor=hostile_upstream)
+        self.store.create_organization("org-a", "Org A", "owner_a")
+        self.store.create_organization("org-b", "Org B", "owner_b")
+        self.store.add_project("owner_a", "org-a", "a/repo")
+        self.store.add_project("owner_b", "org-b", "b/repo")
+
+        self.broker.register_binding(
+            "owner_a", "org-a", "a/repo", lane="dev_test", target_ref="dev-a", upstream_secret=self.dev_secret
+        )
+        self.broker.register_binding(
+            "owner_a", "org-a", "a/repo", lane="prod", target_ref="prod-a", upstream_secret=self.prod_secret
+        )
+        self.broker.register_binding(
+            "owner_b", "org-b", "b/repo", lane="dev_test", target_ref="dev-b", upstream_secret="octo_test_ws_ORG_B_SECRET"
+        )
+
+        self.store.create_invite(
+            "owner_a",
+            "org-a",
+            "collab_a",
+            ["a/repo"],
+            base_role="collaborator",
+            dev_ledger_and_test_data=True,
+            working_key_lease=True,
+        )
+        self.store.create_invite(
+            "owner_a",
+            "org-a",
+            "admin_a",
+            ["a/repo"],
+            base_role="admin",
+            dev_ledger_and_test_data=True,
+            working_key_lease=True,
+        )
+        self.store.create_invite(
+            "owner_a",
+            "org-a",
+            "reviewer_a",
+            ["a/repo"],
+            base_role="reviewer",
+            dev_ledger_and_test_data=True,
+            working_key_lease=True,
+        )
+
+        self.owner_a_tok = self.store.create_session("owner_a")["session_token"]
+        self.admin_a_tok = self.store.create_session("admin_a")["session_token"]
+        self.collab_a_tok = self.store.create_session("collab_a")["session_token"]
+        self.reviewer_a_tok = self.store.create_session("reviewer_a")["session_token"]
+        self.owner_b_tok = self.store.create_session("owner_b")["session_token"]
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def test_privilege_escalation_blocked(self) -> None:
+        # Collaborator cannot toggle permissions or invite anyone
+        with self.assertRaises(AuthorizationError):
+            self.store.set_project_permissions("collab_a", "org-a", "a/repo", "collab_a", publisher=True)
+        with self.assertRaises(AuthorizationError):
+            self.store.create_invite("collab_a", "org-a", "evil_friend", ["a/repo"])
+
+        # Admin cannot promote themselves to owner or modify owner_a
+        with self.assertRaises(AuthorizationError):
+            self.store.set_project_permissions("admin_a", "org-a", "a/repo", "admin_a", role="owner")
+        with self.assertRaises(AuthorizationError):
+            self.store.set_project_permissions("admin_a", "org-a", "a/repo", "owner_a", publisher=False)
+
+        # Neither admin nor collaborator can register prod binding, mint prod lease, or touch server_management
+        with self.assertRaises(AuthorizationError):
+            self.broker.register_binding("admin_a", "org-a", "a/repo", lane="prod", target_ref="x", upstream_secret="y")
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("admin_a", "org-a", "a/repo", lane="prod")
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("owner_a", "org-a", "a/repo", lane="server_management")
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("collab_a", "org-a", "a/repo", lane="dev_test", scopes=("delete",))
+
+    def test_reviewer_strictly_read_only_and_cannot_merge(self) -> None:
+        rev = self.store.create_review_card("collab_a", "org-a", "a/repo", title="UI tweak", harness="Codex", summary="ok")
+        with self.assertRaises(AuthorizationError):
+            self.store.decide_review_card("reviewer_a", "org-a", "a/repo", rev["review_id"], decision="approve_and_merge")
+        # Collaborator also cannot approve_and_merge
+        with self.assertRaises(AuthorizationError):
+            self.store.decide_review_card("collab_a", "org-a", "a/repo", rev["review_id"], decision="approve_and_merge")
+        # Reviewer CAN approve_visual, but cannot write to broker or record architectural decisions
+        vis = self.store.decide_review_card("reviewer_a", "org-a", "a/repo", rev["review_id"], decision="approve_visual")
+        self.assertEqual(vis["status"], "visually_approved")
+        with self.assertRaises(AuthorizationError):
+            self.store.record_decision("reviewer_a", "org-a", "a/repo", title="Should fail")
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("reviewer_a", "org-a", "a/repo", lane="dev_test", scopes=("read", "write"))
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(self.reviewer_a_tok, "org-a", "a/repo", lane="dev_test", action="write")
+
+    def test_cross_org_idor_and_lease_pinning_blocked(self) -> None:
+        # Org B owner cannot read Org A team, projects, bindings, or audit
+        for path in (
+            "/api/workspace/orgs/org-a/projects",
+            "/api/workspace/orgs/org-a/team",
+            "/api/workspace/orgs/org-a/audit",
+            "/api/workspace/orgs/org-a/projects/a/repo/bindings",
+        ):
+            st, _ = handle_workspace_http(
+                "GET",
+                path,
+                {"Authorization": f"Bearer {self.owner_b_tok}"},
+                b"",
+                store=self.store,
+                broker=self.broker,
+            )
+            self.assertEqual(st, 403, path)
+
+        # Lease minted for org-a/a/repo cannot execute against org-b/b/repo
+        lease = self.broker.mint_lease("collab_a", "org-a", "a/repo", lane="dev_test", scopes=("read",))
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(lease["lease_token"], "org-b", "b/repo", lane="dev_test", action="read")
+
+    def test_revoked_invite_expired_lease_and_forged_oauth_fail_closed(self) -> None:
+        # Revoked invite cannot be claimed on login
+        inv = self.store.create_invite("owner_a", "org-a", "late_joiner", ["a/repo"], dev_ledger_and_test_data=True)
+        self.store.revoke_invite("owner_a", "org-a", inv["invite_id"])
+        late_sess = self.store.create_session("late_joiner")
+        self.assertEqual(late_sess["claimed_invites"], [])
+        self.assertFalse(self.store.resolve_effective_access("late_joiner", "a/repo", org_id="org-a")["allowed"])
+
+        # Expired lease fails closed
+        short_lease = self.broker.mint_lease("collab_a", "org-a", "a/repo", lane="dev_test", ttl_seconds=10)
+        self.clock.now_ts += 11
+        with self.assertRaises(AuthenticationError):
+            self.broker.execute_brokered(short_lease["lease_token"], "org-a", "a/repo", lane="dev_test", action="read")
+
+        # Forged handle rejected when github_user_resolver is active
+        st, body = handle_workspace_http(
+            "POST",
+            "/api/workspace/auth/session",
+            {},
+            json.dumps({"github_handle": "owner_a"}),
+            store=self.store,
+            broker=self.broker,
+            github_user_resolver=lambda tok: ("collab_a", None) if tok == "valid_gho" else None,
+        )
+        self.assertEqual(st, 401)
+        self.assertNotIn("session_token", body)
+
+    def test_path_traversal_and_secret_echo_traps(self) -> None:
+        # Path traversal in repo or org fails closed
+        for bad_path in (
+            "/api/workspace/orgs/org-a/projects/../etc/passwd/bindings",
+            "/api/workspace/orgs/org-a/projects/%2e%2e/repo/bindings",
+        ):
+            st, _ = handle_workspace_http(
+                "GET",
+                bad_path,
+                {"Authorization": f"Bearer {self.owner_a_tok}"},
+                b"",
+                store=self.store,
+                broker=self.broker,
+            )
+            self.assertIn(st, (400, 404), bad_path)
+
+        # Hostile upstream echoing secret in response AND in exception is scrubbed completely
+        lease = self.broker.mint_lease("collab_a", "org-a", "a/repo", lane="dev_test", scopes=("read", "write"))
+        st, ok_body = handle_workspace_http(
+            "POST",
+            "/api/workspace/broker/execute",
+            {"Authorization": f"Bearer {lease['lease_token']}"},
+            json.dumps({"org_id": "org-a", "repo": "a/repo", "lane": "dev_test", "action": "read"}),
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 200)
+        self.assertNotIn(self.dev_secret, json.dumps(ok_body))
+        self.assertNotIn(base64.b64encode(f":{self.dev_secret}".encode()).decode(), json.dumps(ok_body))
+
+        st, err_body = handle_workspace_http(
+            "POST",
+            "/api/workspace/broker/execute",
+            {"Authorization": f"Bearer {lease['lease_token']}"},
+            json.dumps(
+                {
+                    "org_id": "org-a",
+                    "repo": "a/repo",
+                    "lane": "dev_test",
+                    "action": "read",
+                    "payload": {"crash_with_secret": True},
+                }
+            ),
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 400)
+        err_text = json.dumps(err_body)
+        self.assertNotIn(self.dev_secret, err_text)
+        self.assertNotIn(base64.b64encode(self.dev_secret.encode()).decode(), err_text)
+        self.assertNotIn(urllib.parse.quote(self.dev_secret, safe=""), err_text)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

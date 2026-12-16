@@ -1,0 +1,182 @@
+"""Layer 3 validation: Metamorphic invariance tests (M1 through M5).
+
+Verifies that meaning-preserving transformations produce identical security
+decisions, permission states, and scrubbed outputs:
+- M1: Identifier normalization (`@MayaC ` + `Pukujan/NYC-Map-Agent` vs canonical)
+- M2: Invite-before-login vs. login-before-invite convergence
+- M3: Permission toggle path invariance (`False -> True -> False` vs `False`)
+- M4: Multi-organization interleaving invariance (Org A mutations never perturb Org B)
+- M5: Multi-encoding secret scrubbing invariance (raw, URL-encoded, Base64, Basic)
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import unittest
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from stack_service.key_broker import KeyBroker, scrub_secret_variants  # noqa: E402
+from stack_service.workspace_store import AuthorizationError, WorkspaceStore  # noqa: E402
+
+
+class WorkspaceMetamorphicTests(unittest.TestCase):
+    def test_m1_identifier_normalization_invariance(self) -> None:
+        """M1: Equivalent handle/repo casings yield identical access & broker verdicts."""
+        store = WorkspaceStore(":memory:")
+        broker = KeyBroker(store, upstream_executor=lambda b, a, p: {"ok": True, "lane": b["lane"]})
+        try:
+            store.create_organization("Studio-One", "Studio One", "  @Pujan  ")
+            store.add_project("PUJAN", "studio-one", "Pukujan/NYC-Map-Agent")
+            broker.register_binding(
+                "@pujan",
+                "STUDIO-ONE",
+                "pukujan/nyc-map-agent",
+                lane="dev_test",
+                target_ref="dev",
+                upstream_secret="octo_test_ws_m1_norm_123456",
+            )
+            store.create_invite(
+                "pujan",
+                "studio-one",
+                "  @MayaC ",
+                ["Pukujan/NYC-Map-Agent"],
+                base_role="collaborator",
+                dev_ledger_and_test_data=True,
+            )
+            store.create_session("MAYAC")
+
+            acc_a = store.resolve_effective_access("mayac", "pukujan/nyc-map-agent", org_id="studio-one")
+            acc_b = store.resolve_effective_access("  @MayaC ", "Pukujan/NYC-Map-Agent", org_id="STUDIO-ONE")
+            self.assertEqual(acc_a, acc_b)
+
+            lease = broker.mint_lease("@MayaC", "STUDIO-ONE", "Pukujan/NYC-Map-Agent", lane="dev_test")
+            res_a = broker.execute_brokered(lease["lease_token"], "studio-one", "pukujan/nyc-map-agent", lane="dev_test")
+            res_b = broker.execute_brokered(lease["lease_token"], "STUDIO-ONE", "Pukujan/NYC-Map-Agent", lane="dev_test")
+            self.assertEqual(res_a, res_b)
+        finally:
+            store.close()
+
+    def test_m2_invite_and_signin_order_invariance(self) -> None:
+        """M2: Inviting before first login vs. after login converges to identical permissions."""
+        def run_order(signin_first: bool) -> dict:
+            store = WorkspaceStore(":memory:")
+            try:
+                store.create_organization("studio", "Studio", "pujan")
+                store.add_project("pujan", "studio", "pukujan/app")
+                if signin_first:
+                    store.create_session("jordan")
+                    store.create_invite(
+                        "pujan",
+                        "studio",
+                        "@jordan",
+                        ["pukujan/app"],
+                        base_role="collaborator",
+                        dev_ledger_and_test_data=True,
+                        publisher=False,
+                        working_key_lease=True,
+                    )
+                else:
+                    store.create_invite(
+                        "pujan",
+                        "studio",
+                        "@jordan",
+                        ["pukujan/app"],
+                        base_role="collaborator",
+                        dev_ledger_and_test_data=True,
+                        publisher=False,
+                        working_key_lease=True,
+                    )
+                    store.create_session("jordan")
+                return store.resolve_effective_access("jordan", "pukujan/app", org_id="studio")
+            finally:
+                store.close()
+
+        self.assertEqual(run_order(False), run_order(True))
+
+    def test_m3_toggle_path_invariance(self) -> None:
+        """M3: Toggling ON then OFF converges to the exact same denied state as staying OFF."""
+        def setup_state(toggle_roundtrip: bool) -> tuple[dict, bool]:
+            store = WorkspaceStore(":memory:")
+            broker = KeyBroker(store, upstream_executor=lambda b, a, p: {"ok": True})
+            try:
+                store.create_organization("studio", "Studio", "pujan")
+                store.add_project("pujan", "studio", "pukujan/app")
+                broker.register_binding(
+                    "pujan", "studio", "pukujan/app", lane="dev_test", target_ref="dev", upstream_secret="octo_test_ws_m3_secret"
+                )
+                store.create_invite("pujan", "studio", "maya", ["pukujan/app"], dev_ledger_and_test_data=False)
+                sess = store.create_session("maya")
+                if toggle_roundtrip:
+                    store.set_project_permissions(
+                        "pujan", "studio", "pukujan/app", "maya", dev_ledger_and_test_data=True, working_key_lease=True
+                    )
+                    store.set_project_permissions(
+                        "pujan", "studio", "pukujan/app", "maya", dev_ledger_and_test_data=False, working_key_lease=False
+                    )
+                denied = False
+                try:
+                    broker.execute_brokered(sess["session_token"], "studio", "pukujan/app", lane="dev_test", action="read")
+                except AuthorizationError:
+                    denied = True
+                return store.resolve_effective_access("maya", "pukujan/app", org_id="studio"), denied
+            finally:
+                store.close()
+
+        self.assertEqual(setup_state(False), setup_state(True))
+        self.assertTrue(setup_state(True)[1])
+
+    def test_m4_multi_org_interleaving_invariance(self) -> None:
+        """M4: Heavy mutations in Org A never affect Org B roster, permissions, or decisions."""
+        def run_with_noise(add_org_a_noise: bool) -> tuple[list, dict, list]:
+            store = WorkspaceStore(":memory:")
+            try:
+                store.create_organization("org-a", "Org A", "owner_a")
+                store.create_organization("org-b", "Org B", "owner_b")
+                store.add_project("owner_b", "org-b", "b/repo")
+                store.create_invite("owner_b", "org-b", "teammate_b", ["b/repo"], dev_ledger_and_test_data=True)
+                store.create_session("teammate_b")
+                store.record_decision("owner_b", "org-b", "b/repo", title="Keep B isolated")
+
+                if add_org_a_noise:
+                    store.add_project("owner_a", "org-a", "a/repo")
+                    store.create_invite("owner_a", "org-a", "teammate_b", ["a/repo"], base_role="reviewer")
+                    store.record_decision("owner_a", "org-a", "a/repo", title="Org A noise decision")
+                    store.set_project_permissions("owner_a", "org-a", "a/repo", "teammate_b", dev_ledger_and_test_data=False)
+
+                projects = store.list_org_projects("teammate_b", "org-b")
+                roster = store.get_team_roster("owner_b", "org-b")
+                decisions = store.list_decisions("teammate_b", "org-b", "b/repo")
+                return projects, roster["members"], [d["title"] for d in decisions]
+            finally:
+                store.close()
+
+        self.assertEqual(run_with_noise(False), run_with_noise(True))
+
+    def test_m5_multi_encoding_secret_scrubbing_invariance(self) -> None:
+        """M5: Raw, URL-encoded, Base64, and Basic-auth variants are all scrubbed equivalently."""
+        raw_secret = "custom_upstream_key+with/special=chars99"
+        variants = [
+            raw_secret,
+            urllib.parse.quote(raw_secret, safe=""),
+            urllib.parse.quote_plus(raw_secret),
+            base64.b64encode(raw_secret.encode()).decode(),
+            base64.b64encode(f":{raw_secret}".encode()).decode(),
+            base64.b64encode(f"user:{raw_secret}".encode()).decode(),
+        ]
+        for variant in variants:
+            payload = {"echo": f"upstream returned {variant} in body", "nested": [variant]}
+            scrubbed = json.dumps(scrub_secret_variants(payload, (raw_secret,)))
+            self.assertNotIn(variant, scrubbed)
+            self.assertNotIn(raw_secret, scrubbed)
+            self.assertIn("[REDACTED]", scrubbed)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

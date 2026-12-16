@@ -1,0 +1,101 @@
+# ACS Multitenant Workspace, Direct Invites & Scoped Key Broker — PDD + SDD
+
+**Status:** Specification & Implementation Contract (Branch `feat/workspace-multitenancy-key-broker`)  
+**Owner Boundary:** Lives strictly inside ACS (`stack_service/` + `acs-constellation` frontend). **`octo-database` stays untouched** as the underlying general workspace and Vault platform.
+
+---
+
+## 1. Problem Observed (PDD)
+
+Founders and small teams collaborating across multiple AI coding apps (`Antigravity`, `Claude Code`, `Codex`, `Cursor`) face three recurring failure modes:
+
+1. **Manual credential handoffs & over-broad blast radius:** Sharing raw project Octo keys or third-party API keys exposes real customer/production data, `delete` permissions, or unrelated workspaces to teammates' AI agents—and revoking a departing collaborator requires rotating shared keys everywhere.
+2. **External invite friction:** Inviting teammates in GitHub repository settings first and separately configuring tool permissions creates drift between GitHub membership and ACS roles.
+3. **Single-tenant assumption & missing browser review loop:** Different studios or client organizations need clean multi-organization isolation, non-technical teammates need a `reviewer` role for visual PR cards without write/merge authority, and both owners and teammates need one browser hub (`/workspace`) unified with `/mcp`.
+
+---
+
+## 2. Architecture: Octo Untouched + Two-Lane Key Broker (SDD)
+
+Octo already provides per-workspace isolation, role-capped workspace API keys (`read`, `write`, `delete`), and an AES-256-GCM encrypted Vault with 1–72h leases and secret-scrubbing relays. Rather than duplicating Octo or adding custom lock machinery inside `octo-database`, ACS separates **human/team governance** from **Octo storage**:
+
+1. **Two Strict Data Lanes per Project:**
+   - **`dev_test` lane (Default Collaborator Target):** Points to the project's **Engineering Ledger (`dev_memory` / `dev_decisions`) and Synthetic / Staging Test Data** Octo workspace (or test Vault relays). Safe for teammates' AI agents to read and write.
+   - **`prod` lane (Strictly Owner-Only):** Points to live customer/app data and production infrastructure. Non-owners can **never** mint `prod` leases or execute `prod` broker actions.
+   - **`server_management` (Strictly Owner-Only):** Never exposed on any shared web API, teammate toggle, or `/mcp` endpoint.
+
+2. **Server-Side Key Bindings + Short-Lived Scoped `acs_lease_` Tokens:**
+   - Raw upstream secrets (Octo workspace keys, test API keys, publishing credentials) are registered server-side in `KeyBroker` (or backed by Octo's encrypted Vault) and **never returned in plaintext** to any teammate or agent.
+   - When an owner enables `dev_ledger_and_test_data` or `working_key_lease` for a collaborator on a project, that collaborator (or their AI app) can mint a time-limited, project-scoped `acs_lease_...` token pinned strictly to `(org_id, repo, user, lane="dev_test", scopes=("read", "write"))`—never `delete`, never `prod`, never `server_management`.
+   - Every broker execution re-reads **live** organization membership and project switches from `WorkspaceStore`, so toggling a switch OFF or revoking a lease/session breaks access **immediately** (including on `/mcp`).
+
+3. **Unified Session Auth Across Web & `/mcp`:**
+   - GitHub sign-in issues an `acs_sess_...` token (stored server-side as an unsalted SHA-256 hash, never in plaintext).
+   - Signing in automatically claims any matching pending direct invites (`invites`) and applies their pre-armed role and permission switches.
+   - `/mcp` accepts `Bearer acs_sess_...` alongside existing `X-GitHub-Token` / `AGENT_STACK_MCP_TOKEN`, resolving live permissions dynamically per repository.
+
+---
+
+## 3. Ten Unbreakable Invariants
+
+| ID | Invariant | Verification Layer |
+| --- | --- | --- |
+| **INV-1** | **Strict Multi-Org Tenant Isolation:** Members of Org A can never list, view, invite, toggle, lease, broker, or audit Org B resources. | Unit, Property Fuzzer, Metamorphic (M4), Adversarial, Holdouts |
+| **INV-2** | **Strict `dev_test` vs. `prod` Lane Isolation:** Non-owners (`admin`, `collaborator`, `reviewer`) can never register `prod` bindings, mint `prod` leases, or execute `prod` broker actions. | Unit, Property Fuzzer, Adversarial, Holdouts |
+| **INV-3** | **`server_management` Is Strictly Owner-Only:** No non-owner role can ever receive, mint, or execute `server_management` scopes on any route or `/mcp`. | Unit, Property Fuzzer, Adversarial, Holdouts |
+| **INV-4** | **Instant Revocation:** Turning a project permission switch OFF, revoking a lease, revoking an invite, or logging out immediately denies subsequent `/api/workspace/*`, `/broker/execute`, and `/mcp` access. | Unit, Property Fuzzer, Metamorphic (M3), Adversarial, Holdouts |
+| **INV-5** | **Zero Raw Secret Leakage:** Raw, URL-encoded (`quote`, `quote_plus`), Base64, and Basic-auth (`:secret`) variants of upstream secrets, session tokens, and lease tokens are scrubbed from all JSON responses, logs, and caught upstream errors. | Unit, Metamorphic (M5), Adversarial, Holdouts |
+| **INV-6** | **Fail-Closed Authorization & Input Validation:** Missing, malformed, unknown, expired, or revoked credentials, malformed `owner/repo` strings, or path-traversal inputs fail closed (`400`/`401`/`403`/`404`). | Unit, Property Fuzzer, Adversarial |
+| **INV-7** | **Role Hierarchy & Reviewer Safeguards:** `owner > admin > collaborator > reviewer`. Only `owner` grants `owner` or touches `prod`; only `owner`/`admin` manage invites, switches, and audits; `reviewer` is strictly read-only on broker writes and cannot `approve_and_merge` PRs (can only `approve_visual` or `request_changes`). | Unit, Property Fuzzer, Adversarial, Holdouts |
+| **INV-8** | **Pre-Armed Direct Invite Activation:** Creating an invite pre-arms project switches and triggers the GitHub invite hook; claiming via sign-in activates those exact switches, whereas revoking the invite prevents activation. | Unit, Metamorphic (M2), Adversarial, Holdouts |
+| **INV-9** | **Identifier Normalization Invariance:** Handles (`@MayaC`, `mayac`, `  @MayaC `) and repo slugs (`Pukujan/NYC-Map-Agent` vs. `pukujan/nyc-map-agent`) resolve identically across auth, toggles, invites, and `/mcp`. | Metamorphic (M1), Unit |
+| **INV-10** | **Complete Immutable Audit Trail:** Every invite, invite revocation, role/permission change, lease mint/revocation, session revocation, binding change, and broker execution appends an audit entry visible to `owner`/`admin` of that org only. | Unit, Property Fuzzer, Holdouts |
+
+---
+
+## 4. Non-Goals
+
+- Does **not** modify `octo-database` code, schemas, or auth middleware.
+- Does **not** expose raw upstream Octo keys, Vault secrets, or GitHub OAuth tokens inside browser responses or teammate agent prompts.
+- Does **not** expand the hosted `/mcp` JSON-RPC tool count beyond the 6 workflow tools (`stack_start_task`, `stack_file_goal`, `stack_prepare_pr`, `stack_explain_failure`, `stack_record_decision`, `stack_audit_health`).
+- Does **not** deploy live infrastructure changes (`komodo/`, `terraform/`, VPS) — Server Management remains owner-only.
+
+---
+
+## 5. REST API Contract (`/api/workspace/*`)
+
+All endpoints return JSON (`Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store`) and pass through secret scrubbing.
+
+- **Auth & Session**
+  - `POST /api/workspace/auth/session` — Body: `{"github_handle": "...", "github_token": "...", "org_id": "..."}` -> `200 {"session_token": "acs_sess_...", "user": {...}, "orgs": [...], "claimed_invites": [...]}`.
+  - `POST /api/workspace/auth/logout` — `Authorization: Bearer acs_sess_...` -> `200 {"revoked": true}`.
+  - `GET /api/workspace/me` — Returns current user, org memberships, active roles per org, and connected AI coding apps.
+- **Projects (Multitenant per Org)**
+  - `GET /api/workspace/orgs/{org_id}/projects` — Lists org projects with caller's active role badges, pending review count, decision count, and lane labels.
+  - `POST /api/workspace/orgs/{org_id}/projects` — (`owner`/`admin`) Registers a repository in the org with optional `dev_workspace_label` and `prod_workspace_label`.
+- **Team Roster, Direct Invites & Role Switches**
+  - `GET /api/workspace/orgs/{org_id}/team?repo=owner/name` — Lists members, pending invites, per-project permission switches, and `owner_only_boundaries`.
+  - `PATCH /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/permissions/{handle}` — (`owner`/`admin`) Toggles `dev_ledger_and_test_data`, `publisher`, `working_key_lease`, or `role`.
+  - `POST /api/workspace/orgs/{org_id}/invites` — (`owner`/`admin`) Creates direct invite for `github_handle_or_email` across `repos`, setting `base_role` and starting switches, dispatching GitHub invite hook.
+  - `DELETE /api/workspace/orgs/{org_id}/invites/{invite_id}` — (`owner`/`admin`) Revokes pending invite immediately.
+- **Key Bindings, Scoped Leases & Broker Execution**
+  - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/bindings` — Registers server-side secret binding (`lane` = `dev_test` or `prod`; `prod` is owner-only). Never echoes `upstream_secret`.
+  - `GET /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/bindings` — Lists binding metadata (`id`, `lane`, `target_ref`, `secret_fingerprint`, never raw secret).
+  - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/leases` — Mints revocable `acs_lease_...` token (`dev_test` only for non-owners; `scopes` subset of `["read", "write"]`).
+  - `DELETE /api/workspace/orgs/{org_id}/leases/{lease_id}` — Instantly revokes lease (`owner`/`admin`, or lease creator).
+  - `POST /api/workspace/broker/execute` — Accepts `Authorization: Bearer acs_lease_...` or `acs_sess_...`, body `{"org_id": "...", "repo": "owner/name", "lane": "dev_test", "action": "read|write", "payload": {...}}`.
+- **Visual Reviews, Decision Ledger & Audit**
+  - `GET /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/reviews` & `POST .../reviews`
+  - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/reviews/{review_id}/decision` — Body: `{"decision": "approve_and_merge|approve_visual|request_changes", "note": "..."}`
+  - `GET /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/decisions` & `POST .../decisions` (supports `supersedes_id`)
+  - `GET /api/workspace/orgs/{org_id}/audit` — (`owner`/`admin`) Returns org-scoped audit log.
+
+---
+
+## 6. Five-Layer Verification Map
+
+1. **Layer 1 (PDD + SDD):** This contract (`docs/WORKSPACE_MULTITENANCY_PDD_SDD.md`).
+2. **Layer 2 (Deterministic Unit + Property Fuzzer):** `scripts/test_workspace_system.py` (unit contracts, `/mcp` unified auth, + 250-step seeded state-machine fuzzer asserting INV-1..INV-10 after every random action).
+3. **Layer 3 (Metamorphic):** `scripts/test_workspace_metamorphic.py` (M1–M5 invariance across normalization, invite/login order, toggle paths, multi-org interleaving, and multi-encoding secret scrubbing).
+4. **Layer 4 (Adversarial Security):** `scripts/test_workspace_adversarial.py` (privilege escalation, reviewer write/merge traps, cross-org IDOR, expired/revoked lease replay, secret echo traps, path traversal).
+5. **Layer 5 (Black-Box Live-HTTP Holdouts):** `scripts/run_workspace_holdouts.py` (`HLD-W1` through `HLD-W6` over real `ThreadingHTTPServer` sockets with zero internal DB peeks).

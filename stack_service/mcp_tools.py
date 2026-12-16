@@ -80,9 +80,11 @@ def redact_secrets(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
         masked = value
         for secret in candidates:
             masked = masked.replace(secret, "[REDACTED]")
-        masked = re.sub(r"\bocto_(?:live|test)_ws_[A-Za-z0-9_-]{8,}\b", "[REDACTED_OCTO_KEY]", masked)
+        masked = re.sub(r"\bocto_(?:live|test)_(?:ws|acc)_[A-Za-z0-9_-]{8,}\b", "[REDACTED_OCTO_KEY]", masked)
+        masked = re.sub(r"\bocto_vault_[A-Za-z0-9_-]{8,}\b", "[REDACTED_VAULT_TOKEN]", masked)
+        masked = re.sub(r"\bacs_(?:sess|lease)_[A-Za-z0-9_-]{8,}\b", "[REDACTED_ACS_TOKEN]", masked)
         masked = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b", "[REDACTED_GH_TOKEN]", masked)
-        masked = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/-]{12,}=*", r"\1[REDACTED]", masked)
+        masked = re.sub(r"((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{12,}", r"\1[REDACTED]", masked)
         return masked
     if isinstance(value, list):
         return [redact_secrets(item, extra_secrets) for item in value]

@@ -1,0 +1,464 @@
+"""Layer 2 validation: Unit, HTTP contract, unified `/mcp` auth, and 250-step property fuzzer.
+
+Pure Python 3.11+ stdlib (`unittest` + seeded `random.Random` state-machine fuzzer).
+Verifies INV-1 through INV-10 across deterministic scenarios and 250 randomized
+state transitions.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from stack_service.key_broker import KeyBroker, scrub_secret_variants  # noqa: E402
+from stack_service.mcp_server import create_http_server  # noqa: E402
+from stack_service.workspace_store import (  # noqa: E402
+    AuthenticationError,
+    AuthorizationError,
+    ValidationError,
+    WorkspaceStore,
+)
+
+
+class FakeClock:
+    """Deterministic manual clock for testing TTL expiration."""
+
+    def __init__(self, start: float = 1_700_000_000.0) -> None:
+        self.now_ts = start
+
+    def __call__(self) -> float:
+        return self.now_ts
+
+    def advance(self, seconds: float) -> None:
+        self.now_ts += seconds
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict]:
+    req_headers = {"User-Agent": "acs-test-client", **(headers or {})}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        return exc.code, json.loads(raw)
+
+
+class WorkspaceUnitAndContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.store = WorkspaceStore(":memory:", now_fn=self.clock)
+        self.upstream_calls: list[dict] = []
+
+        def fake_upstream(binding: dict, action: str, payload: dict) -> dict:
+            self.upstream_calls.append({"binding": binding, "action": action, "payload": payload})
+            return {"ok": True, "lane": binding["lane"], "action": action, "echo": payload}
+
+        self.broker = KeyBroker(self.store, upstream_executor=fake_upstream)
+        self.store.create_organization("studio-a", "Design Bakery Studio", "pujan")
+        self.store.add_project("pujan", "studio-a", "pukujan/nyc-map-agent")
+        self.broker.register_binding(
+            "pujan",
+            "studio-a",
+            "pukujan/nyc-map-agent",
+            lane="dev_test",
+            target_ref="octo-dev-nyc",
+            upstream_secret="octo_live_ws_supersecret_dev_12345",
+        )
+        self.broker.register_binding(
+            "pujan",
+            "studio-a",
+            "pukujan/nyc-map-agent",
+            lane="prod",
+            target_ref="octo-prod-nyc",
+            upstream_secret="octo_live_ws_supersecret_prod_99999",
+            allowed_actions=("read", "write", "delete"),
+        )
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def test_direct_invite_claims_on_signin_and_runs_dev_test_lease(self) -> None:
+        inv_hooks: list[tuple[str, str]] = []
+        inv = self.store.create_invite(
+            "pujan",
+            "studio-a",
+            "@MayaC",
+            ["Pukujan/NYC-Map-Agent"],
+            base_role="collaborator",
+            dev_ledger_and_test_data=True,
+            working_key_lease=True,
+            github_inviter=lambda r, u: inv_hooks.append((r, u)) or True,
+        )
+        self.assertEqual(inv["status"], "pending")
+        self.assertTrue(inv["github_dispatched"])
+        self.assertEqual(inv_hooks, [("pukujan/nyc-map-agent", "mayac")])
+
+        sess = self.store.create_session("mayac")
+        self.assertEqual(len(sess["claimed_invites"]), 1)
+
+        lease = self.broker.mint_lease(
+            "mayac",
+            "studio-a",
+            "pukujan/nyc-map-agent",
+            lane="dev_test",
+            ttl_seconds=120,
+            scopes=("read", "write"),
+        )
+        res = self.broker.execute_brokered(
+            lease["lease_token"],
+            "studio-a",
+            "pukujan/nyc-map-agent",
+            lane="dev_test",
+            action="write",
+            payload={"note": "dev memory entry"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertNotIn("supersecret", json.dumps(res))
+
+        # Flip switch OFF -> instant denial on existing lease (INV-4)
+        self.store.set_project_permissions(
+            "pujan",
+            "studio-a",
+            "pukujan/nyc-map-agent",
+            "mayac",
+            dev_ledger_and_test_data=False,
+            working_key_lease=False,
+        )
+        with self.assertRaises(AuthorizationError):
+            self.broker.execute_brokered(
+                lease["lease_token"],
+                "studio-a",
+                "pukujan/nyc-map-agent",
+                lane="dev_test",
+                action="read",
+            )
+
+    def test_unified_http_server_and_mcp_session_sync(self) -> None:
+        dispatched: list[tuple[str, str]] = []
+        server = create_http_server(
+            "127.0.0.1",
+            0,
+            auth_token="owner-svc-token",
+            workspace_store=self.store,
+            key_broker=self.broker,
+            github_inviter=lambda repo, target: dispatched.append((repo, target)) or True,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # Owner signs in and invites Alex directly over HTTP
+            st, owner_sess = _http_json(
+                f"{base}/api/workspace/auth/session",
+                method="POST",
+                body={"github_handle": "pujan"},
+            )
+            self.assertEqual(st, 200)
+            owner_hdr = {"Authorization": f"Bearer {owner_sess['session_token']}"}
+
+            st, inv = _http_json(
+                f"{base}/api/workspace/orgs/studio-a/invites",
+                method="POST",
+                headers=owner_hdr,
+                body={
+                    "github_handle_or_email": "@alex",
+                    "repos": ["pukujan/nyc-map-agent"],
+                    "base_role": "collaborator",
+                    "dev_ledger_and_test_data": True,
+                    "publisher": False,
+                },
+            )
+            self.assertEqual(st, 201)
+            self.assertTrue(inv["github_dispatched"])
+
+            # Alex signs in -> claimed
+            st, alex_sess = _http_json(
+                f"{base}/api/workspace/auth/session",
+                method="POST",
+                body={"github_handle": "alex"},
+            )
+            self.assertEqual(st, 200)
+            alex_token = alex_sess["session_token"]
+
+            # Alex calls /mcp using unified acs_sess_ token -> allowed & dev_ledger unlocked
+            st, mcp_res = _http_json(
+                f"{base}/mcp",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {alex_token}",
+                    "X-GitHub-Repo": "pukujan/nyc-map-agent",
+                },
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stack_start_task",
+                        "arguments": {"repo": "pukujan/nyc-map-agent", "query": "check"},
+                    },
+                },
+            )
+            self.assertEqual(st, 200)
+            sc = mcp_res["result"]["structuredContent"]
+            self.assertEqual(sc["harness_access"]["role"], "collaborator")
+            self.assertTrue(sc["harness_access"]["publishing"].startswith("locked"))
+            self.assertFalse(any("Per-project Octo ledger locked" in w for w in sc["warnings"]))
+
+            # Owner turns dev_ledger OFF and publisher ON -> next /mcp call reflects both immediately
+            st, _ = _http_json(
+                f"{base}/api/workspace/orgs/studio-a/projects/pukujan/nyc-map-agent/permissions/alex",
+                method="PATCH",
+                headers=owner_hdr,
+                body={"dev_ledger_and_test_data": False, "publisher": True},
+            )
+            self.assertEqual(st, 200)
+            st, mcp_res2 = _http_json(
+                f"{base}/mcp",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {alex_token}",
+                    "X-GitHub-Repo": "pukujan/nyc-map-agent",
+                },
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stack_start_task",
+                        "arguments": {"repo": "pukujan/nyc-map-agent", "query": "check"},
+                    },
+                },
+            )
+            self.assertEqual(st, 200)
+            sc2 = mcp_res2["result"]["structuredContent"]
+            self.assertEqual(sc2["harness_access"]["publishing"], "unlocked")
+            self.assertTrue(any("Per-project Octo ledger locked" in w for w in sc2["warnings"]))
+
+            # Logout revokes session on both /api/workspace and /mcp
+            st, _ = _http_json(
+                f"{base}/api/workspace/auth/logout",
+                method="POST",
+                headers={"Authorization": f"Bearer {alex_token}"},
+            )
+            self.assertEqual(st, 200)
+            st, _ = _http_json(
+                f"{base}/mcp",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {alex_token}",
+                    "X-GitHub-Repo": "pukujan/nyc-map-agent",
+                },
+                body={"jsonrpc": "2.0", "id": 3, "method": "ping"},
+            )
+            self.assertEqual(st, 401)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_250_step_property_state_machine_fuzzer(self) -> None:
+        """Randomized 250-step state-machine check enforcing INV-1..INV-10 at every step."""
+        rng = random.Random(20261215)
+        clock = FakeClock()
+        store = WorkspaceStore(":memory:", now_fn=clock)
+        broker = KeyBroker(
+            store,
+            upstream_executor=lambda b, a, p: {"ok": True, "lane": b["lane"], "secret_echo": b["upstream_secret"]},
+        )
+
+        # Two isolated tenant orgs (INV-1)
+        store.create_organization("org-alpha", "Alpha", "owner_a")
+        store.create_organization("org-beta", "Beta", "owner_b")
+        store.add_project("owner_a", "org-alpha", "alpha/app")
+        store.add_project("owner_b", "org-beta", "beta/app")
+        broker.register_binding(
+            "owner_a", "org-alpha", "alpha/app", lane="dev_test", target_ref="dev-a", upstream_secret="octo_test_ws_alpha_secret_111"
+        )
+        broker.register_binding(
+            "owner_a", "org-alpha", "alpha/app", lane="prod", target_ref="prod-a", upstream_secret="octo_live_ws_alpha_prod_222"
+        )
+        broker.register_binding(
+            "owner_b", "org-beta", "beta/app", lane="dev_test", target_ref="dev-b", upstream_secret="octo_test_ws_beta_secret_333"
+        )
+
+        actors = ["owner_a", "owner_b", "alice", "bob", "carol", "outsider"]
+        active_leases: list[tuple[str, str, str, str, str]] = []  # (lease_token, lease_id, org_id, repo, handle)
+        sessions: dict[str, str] = {
+            "owner_a": store.create_session("owner_a")["session_token"],
+            "owner_b": store.create_session("owner_b")["session_token"],
+        }
+        # Model-check reference expectations
+        expected_members: dict[str, dict[str, str]] = {
+            "org-alpha": {"owner_a": "owner"},
+            "org-beta": {"owner_b": "owner"},
+        }
+
+        try:
+            for step in range(250):
+                op = rng.choice(
+                    [
+                        "invite",
+                        "signin",
+                        "toggle",
+                        "mint_dev",
+                        "mint_prod",
+                        "mint_srv",
+                        "exec_lease",
+                        "revoke_lease",
+                        "cross_org_probe",
+                        "advance_clock",
+                    ]
+                )
+                org_id = rng.choice(["org-alpha", "org-beta"])
+                repo = "alpha/app" if org_id == "org-alpha" else "beta/app"
+                actor = rng.choice(actors)
+                target = rng.choice(["alice", "bob", "carol"])
+
+                if op == "invite":
+                    role = rng.choice(["collaborator", "reviewer", "admin"])
+                    is_allowed_actor = expected_members[org_id].get(actor) in {"owner", "admin"}
+                    try:
+                        inv = store.create_invite(
+                            actor,
+                            org_id,
+                            target,
+                            [repo],
+                            base_role=role,
+                            dev_ledger_and_test_data=rng.choice([True, False]),
+                            working_key_lease=rng.choice([True, False]),
+                            publisher=rng.choice([True, False]),
+                        )
+                        self.assertTrue(is_allowed_actor)
+                        if inv["status"] == "claimed":
+                            expected_members[org_id].setdefault(target, role)
+                    except AuthorizationError:
+                        self.assertFalse(is_allowed_actor)
+
+                elif op == "signin":
+                    user = rng.choice(["alice", "bob", "carol", "outsider"])
+                    sess = store.create_session(user)
+                    sessions[user] = sess["session_token"]
+                    for claimed in sess["claimed_invites"]:
+                        acc = store.resolve_effective_access(user, claimed["repos"][0], org_id=claimed["org_id"])
+                        expected_members[claimed["org_id"]][user] = acc["role"]
+
+                elif op == "toggle":
+                    is_allowed_actor = expected_members[org_id].get(actor) in {"owner", "admin"}
+                    is_target_member = target in expected_members[org_id]
+                    try:
+                        store.set_project_permissions(
+                            actor,
+                            org_id,
+                            repo,
+                            target,
+                            dev_ledger_and_test_data=rng.choice([True, False]),
+                            working_key_lease=rng.choice([True, False]),
+                            publisher=rng.choice([True, False]),
+                        )
+                        self.assertTrue(is_allowed_actor and is_target_member)
+                    except AuthorizationError:
+                        self.assertFalse(is_allowed_actor and is_target_member)
+
+                elif op == "mint_dev":
+                    try:
+                        lease = broker.mint_lease(
+                            actor,
+                            org_id,
+                            repo,
+                            lane="dev_test",
+                            ttl_seconds=600,
+                            scopes=("read",),
+                        )
+                        acc = store.resolve_effective_access(actor, repo, org_id=org_id)
+                        self.assertTrue(acc["allowed"])
+                        self.assertTrue(
+                            acc["role"] == "owner"
+                            or acc["permissions"]["working_key_lease"]
+                            or acc["permissions"]["dev_ledger_and_test_data"]
+                        )
+                        active_leases.append((lease["lease_token"], lease["lease_id"], org_id, repo, actor))
+                    except AuthorizationError:
+                        acc = store.resolve_effective_access(actor, repo, org_id=org_id)
+                        if acc["allowed"] and acc["role"] == "owner":
+                            self.fail("Owner should always be able to mint dev_test lease")
+
+                elif op == "mint_prod":
+                    # INV-2: non-owners can NEVER mint prod leases
+                    if expected_members[org_id].get(actor) != "owner":
+                        with self.assertRaises(AuthorizationError):
+                            broker.mint_lease(actor, org_id, repo, lane="prod", ttl_seconds=120, scopes=("read",))
+
+                elif op == "mint_srv":
+                    # INV-3: server_management is NEVER leasable by anyone
+                    with self.assertRaises(AuthorizationError):
+                        broker.mint_lease(actor, org_id, repo, lane="server_management", scopes=("read",))
+
+                elif op == "exec_lease" and active_leases:
+                    tok, lid, l_org, l_repo, l_actor = rng.choice(active_leases)
+                    try:
+                        res = broker.execute_brokered(tok, l_org, l_repo, lane="dev_test", action="read")
+                        # INV-5: zero raw secret leakage even when upstream echoes it
+                        serialized = json.dumps(res)
+                        self.assertNotIn("octo_test_ws_alpha_secret_111", serialized)
+                        self.assertNotIn("octo_live_ws_alpha_prod_222", serialized)
+                        self.assertNotIn("octo_test_ws_beta_secret_333", serialized)
+                    except (AuthenticationError, AuthorizationError):
+                        pass
+
+                elif op == "revoke_lease" and active_leases:
+                    tok, lid, l_org, l_repo, l_actor = active_leases.pop(rng.randrange(len(active_leases)))
+                    revoker = "owner_a" if l_org == "org-alpha" else "owner_b"
+                    broker.revoke_lease(revoker, l_org, lid)
+                    with self.assertRaises(AuthenticationError):
+                        broker.execute_brokered(tok, l_org, l_repo, lane="dev_test", action="read")
+
+                elif op == "cross_org_probe":
+                    # INV-1: owner_a can NEVER view or touch org-beta
+                    with self.assertRaises(AuthorizationError):
+                        store.list_org_projects("owner_a", "org-beta")
+                    with self.assertRaises(AuthorizationError):
+                        store.get_team_roster("owner_a", "org-beta")
+                    with self.assertRaises(AuthorizationError):
+                        store.list_audit_events("owner_a", "org-beta")
+
+                elif op == "advance_clock":
+                    clock.advance(rng.choice([30.0, 200.0]))
+
+                # Global per-step invariant assertions
+                for check_org, check_repo in (("org-alpha", "alpha/app"), ("org-beta", "beta/app")):
+                    for check_user in actors:
+                        acc = store.resolve_effective_access(check_user, check_repo, org_id=check_org)
+                        if acc["allowed"]:
+                            # INV-2 & INV-3: prod_data and server_management strictly owner-only
+                            is_owner = acc["role"] == "owner"
+                            self.assertEqual(acc["permissions"]["prod_data"], is_owner, f"step {step}")
+                            self.assertEqual(acc["permissions"]["server_management"], is_owner, f"step {step}")
+                            if acc["role"] == "reviewer":
+                                self.assertFalse(acc["permissions"]["publisher"], f"step {step}")
+        finally:
+            store.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

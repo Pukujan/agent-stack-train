@@ -1,0 +1,1404 @@
+"""SQLite-backed multitenant workspace store for ACS.
+
+Stores organizations, project bindings, per-project collaborator permissions,
+direct teammate invites, hashed session/lease credentials, visual review cards,
+decision ledger entries, and immutable audit events. Pure Python 3.11+ stdlib.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+ROLE_RANK: dict[str, int] = {
+    "reviewer": 1,
+    "collaborator": 2,
+    "admin": 3,
+    "owner": 4,
+}
+VALID_ROLES = frozenset(ROLE_RANK.keys())
+ASSIGNABLE_INVITE_ROLES = frozenset({"reviewer", "collaborator", "admin"})
+VALID_LANES = frozenset({"dev_test", "prod"})
+VALID_REVIEW_DECISIONS = frozenset({"approve_and_merge", "approve_visual", "request_changes"})
+VALID_APP_STATUSES = frozenset({"connected", "not_linked", "revoked"})
+
+_HANDLE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,37}[a-z0-9])?$")
+_EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
+_ORG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+class WorkspaceError(Exception):
+    """Base error for ACS workspace and key-broker operations."""
+
+    status_code = 400
+    error_code = "workspace_error"
+
+
+class ValidationError(WorkspaceError):
+    """Input failed strict syntactic or semantic validation."""
+
+    status_code = 400
+    error_code = "validation_error"
+
+
+class AuthenticationError(WorkspaceError):
+    """Caller credential is missing, expired, revoked, or unrecognized."""
+
+    status_code = 401
+    error_code = "unauthorized"
+
+
+class AuthorizationError(WorkspaceError):
+    """Authenticated caller lacks permission for the requested tenant or scope."""
+
+    status_code = 403
+    error_code = "forbidden"
+
+
+class NotFoundError(WorkspaceError):
+    """Requested resource does not exist inside the caller's visible scope."""
+
+    status_code = 404
+    error_code = "not_found"
+
+
+def normalize_handle(raw: str) -> str:
+    """Normalize a GitHub handle (`@MayaC ` -> `mayac`) or raise ValidationError."""
+    if not isinstance(raw, str):
+        raise ValidationError("GitHub handle must be a string")
+    cleaned = raw.strip().lstrip("@").strip().lower()
+    if not cleaned or not _HANDLE_RE.match(cleaned):
+        raise ValidationError("Invalid GitHub handle")
+    return cleaned
+
+
+def normalize_invite_target(raw: str) -> tuple[str, str]:
+    """Normalize an invite recipient into `('handle'|'email', value)`."""
+    if not isinstance(raw, str):
+        raise ValidationError("Invite target must be a string")
+    trimmed = raw.strip()
+    if "@" in trimmed and not trimmed.startswith("@"):
+        email = trimmed.lower()
+        if not _EMAIL_RE.match(email):
+            raise ValidationError("Invalid email address")
+        return "email", email
+    return "handle", normalize_handle(trimmed)
+
+
+def normalize_repo(raw: str) -> str:
+    """Normalize an `owner/repo` slug and reject traversal or invalid segments."""
+    if not isinstance(raw, str):
+        raise ValidationError("Repository must be a string")
+    cleaned = raw.strip().lower()
+    if not cleaned or ".." in cleaned or "\\" in cleaned or "%" in cleaned:
+        raise ValidationError("Invalid repository format")
+    if not _REPO_RE.match(cleaned):
+        raise ValidationError("Repository must use owner/repo format")
+    owner, name = cleaned.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValidationError("Invalid repository segment")
+    return cleaned
+
+
+def normalize_org_id(raw: str) -> str:
+    """Normalize and validate an organization/workspace slug."""
+    if not isinstance(raw, str):
+        raise ValidationError("Organization ID must be a string")
+    cleaned = raw.strip().lower()
+    if not cleaned or not _ORG_ID_RE.match(cleaned):
+        raise ValidationError("Invalid organization ID")
+    return cleaned
+
+
+def hash_token(raw: str) -> str:
+    """Compute SHA-256 hex digest for session and lease tokens."""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _schema_sql() -> str:
+    return """
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS organizations (
+        org_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        owner_handle TEXT NOT NULL,
+        created_at REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS org_members (
+        org_id TEXT NOT NULL,
+        handle TEXT NOT NULL,
+        email TEXT,
+        base_role TEXT NOT NULL,
+        joined_at REAL NOT NULL,
+        PRIMARY KEY (org_id, handle),
+        FOREIGN KEY (org_id) REFERENCES organizations(org_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS projects (
+        org_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        dev_workspace_label TEXT NOT NULL DEFAULT '',
+        prod_workspace_label TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        PRIMARY KEY (org_id, repo),
+        FOREIGN KEY (org_id) REFERENCES organizations(org_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS project_permissions (
+        org_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        handle TEXT NOT NULL,
+        role TEXT,
+        dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0,
+        publisher INTEGER NOT NULL DEFAULT 0,
+        working_key_lease INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (org_id, repo, handle),
+        FOREIGN KEY (org_id, repo) REFERENCES projects(org_id, repo) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS invites (
+        invite_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        target_kind TEXT NOT NULL,
+        target_value TEXT NOT NULL,
+        repos_json TEXT NOT NULL,
+        base_role TEXT NOT NULL,
+        dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0,
+        publisher INTEGER NOT NULL DEFAULT 0,
+        working_key_lease INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        github_dispatched INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        claimed_by TEXT,
+        claimed_at REAL,
+        revoked_at REAL,
+        FOREIGN KEY (org_id) REFERENCES organizations(org_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        handle TEXT NOT NULL,
+        email TEXT,
+        default_org_id TEXT,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        revoked_at REAL
+    );
+
+    CREATE TABLE IF NOT EXISTS key_bindings (
+        binding_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        lane TEXT NOT NULL,
+        target_ref TEXT NOT NULL,
+        secret_ciphertext TEXT NOT NULL,
+        secret_fingerprint TEXT NOT NULL,
+        allowed_actions_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        UNIQUE (org_id, repo, lane),
+        FOREIGN KEY (org_id, repo) REFERENCES projects(org_id, repo) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS key_leases (
+        lease_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        org_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        handle TEXT NOT NULL,
+        lane TEXT NOT NULL,
+        scopes_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        revoked_at REAL,
+        FOREIGN KEY (org_id, repo) REFERENCES projects(org_id, repo) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS connected_apps (
+        handle TEXT NOT NULL,
+        app_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (handle, app_name)
+    );
+
+    CREATE TABLE IF NOT EXISTS review_cards (
+        review_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        title TEXT NOT NULL,
+        author_handle TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        before_label TEXT NOT NULL DEFAULT 'Before',
+        after_label TEXT NOT NULL DEFAULT 'After',
+        checks_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decided_by TEXT,
+        decision_note TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        FOREIGN KEY (org_id, repo) REFERENCES projects(org_id, repo) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS decisions (
+        decision_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        title TEXT NOT NULL,
+        rationale TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'manual',
+        status TEXT NOT NULL,
+        supersedes_id TEXT,
+        created_by TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        FOREIGN KEY (org_id, repo) REFERENCES projects(org_id, repo) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        org_id TEXT NOT NULL,
+        actor_handle TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        detail_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+    );
+    """
+
+
+class WorkspaceStore:
+    """Thread-safe SQLite store governing multitenant orgs, roles, invites, and leases."""
+
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        now_fn: Callable[[], float] | None = None,
+    ) -> None:
+        resolved = db_path if db_path is not None else os.environ.get("AGENT_STACK_WORKSPACE_DB") or ":memory:"
+        self._db_path = str(resolved)
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._now = now_fn or time.time
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(_schema_sql())
+            self._conn.commit()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        with self._lock:
+            self._conn.close()
+
+    def now(self) -> float:
+        """Return current epoch timestamp from configured clock."""
+        return float(self._now())
+
+    def _audit(
+        self,
+        org_id: str,
+        actor_handle: str,
+        action: str,
+        target: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO audit_events (org_id, actor_handle, action, target, detail_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (org_id, actor_handle, action, target, json.dumps(detail or {}, sort_keys=True), self.now()),
+        )
+
+    def _require_org(self, org_id: str) -> sqlite3.Row:
+        norm_org = normalize_org_id(org_id)
+        row = self._conn.execute(
+            "SELECT org_id, name, owner_handle, created_at FROM organizations WHERE org_id = ?",
+            (norm_org,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("Organization not found")
+        return row
+
+    def _require_member(self, org_id: str, handle: str) -> sqlite3.Row:
+        norm_org = normalize_org_id(org_id)
+        norm_handle = normalize_handle(handle)
+        self._require_org(norm_org)
+        row = self._conn.execute(
+            "SELECT org_id, handle, email, base_role, joined_at FROM org_members WHERE org_id = ? AND handle = ?",
+            (norm_org, norm_handle),
+        ).fetchone()
+        if row is None:
+            raise AuthorizationError("Caller is not a member of this organization")
+        return row
+
+    def _require_project(self, org_id: str, repo: str) -> sqlite3.Row:
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo)
+        row = self._conn.execute(
+            "SELECT * FROM projects WHERE org_id = ? AND repo = ?",
+            (norm_org, norm_repo),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("Project not found in organization")
+        return row
+
+    # ------------------------------------------------------------------
+    # Organizations & Projects
+    # ------------------------------------------------------------------
+
+    def create_organization(self, org_id: str, name: str, owner_handle: str) -> dict[str, Any]:
+        """Create a tenant organization and seat its initial owner."""
+        norm_org = normalize_org_id(org_id)
+        norm_owner = normalize_handle(owner_handle)
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValidationError("Organization name is required")
+        ts = self.now()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT org_id FROM organizations WHERE org_id = ?", (norm_org,)
+            ).fetchone()
+            if existing is not None:
+                raise ValidationError("Organization already exists")
+            self._conn.execute(
+                "INSERT INTO organizations (org_id, name, owner_handle, created_at) VALUES (?, ?, ?, ?)",
+                (norm_org, clean_name, norm_owner, ts),
+            )
+            self._conn.execute(
+                "INSERT INTO org_members (org_id, handle, base_role, joined_at) VALUES (?, ?, 'owner', ?)",
+                (norm_org, norm_owner, ts),
+            )
+            self._audit(norm_org, norm_owner, "org.created", norm_org, {"name": clean_name})
+            self._conn.commit()
+        return {"org_id": norm_org, "name": clean_name, "owner_handle": norm_owner}
+
+    def add_project(
+        self,
+        actor_handle: str,
+        org_id: str,
+        repo: str,
+        *,
+        description: str = "",
+        dev_workspace_label: str = "",
+        prod_workspace_label: str = "",
+    ) -> dict[str, Any]:
+        """Register a GitHub repository inside an organization (`owner` or `admin`)."""
+        norm_org = normalize_org_id(org_id)
+        norm_actor = normalize_handle(actor_handle)
+        norm_repo = normalize_repo(repo)
+        with self._lock:
+            member = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[member["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can add projects")
+            ts = self.now()
+            dev_label = dev_workspace_label.strip() or f"{norm_repo} (Dev Ledger & Test Data)"
+            prod_label = prod_workspace_label.strip() or f"{norm_repo} (Production · Owner Only)"
+            self._conn.execute(
+                """
+                INSERT INTO projects (org_id, repo, description, dev_workspace_label, prod_workspace_label, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(org_id, repo) DO UPDATE SET
+                    description = excluded.description,
+                    dev_workspace_label = excluded.dev_workspace_label,
+                    prod_workspace_label = excluded.prod_workspace_label
+                """,
+                (norm_org, norm_repo, description.strip(), dev_label, prod_label, ts),
+            )
+            self._audit(norm_org, norm_actor, "project.added", norm_repo, {"dev_lane": dev_label})
+            self._conn.commit()
+        return {
+            "org_id": norm_org,
+            "repo": norm_repo,
+            "description": description.strip(),
+            "dev_workspace_label": dev_label,
+            "prod_workspace_label": prod_label,
+        }
+
+    def list_user_orgs(self, handle: str) -> list[dict[str, Any]]:
+        """List organizations the user belongs to with their base role."""
+        norm_handle = normalize_handle(handle)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT o.org_id, o.name, o.owner_handle, m.base_role
+                FROM org_members m
+                JOIN organizations o ON o.org_id = m.org_id
+                WHERE m.handle = ?
+                ORDER BY o.created_at ASC, o.org_id ASC
+                """,
+                (norm_handle,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_org_projects(self, actor_handle: str, org_id: str) -> list[dict[str, Any]]:
+        """List projects in an organization along with caller's active role badges."""
+        norm_org = normalize_org_id(org_id)
+        norm_actor = normalize_handle(actor_handle)
+        with self._lock:
+            self._require_member(norm_org, norm_actor)
+            projects = self._conn.execute(
+                "SELECT * FROM projects WHERE org_id = ? ORDER BY repo ASC",
+                (norm_org,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for proj in projects:
+                repo = proj["repo"]
+                access = self.resolve_effective_access(norm_actor, repo, org_id=norm_org)
+                if not access["allowed"]:
+                    continue
+                pending_reviews = self._conn.execute(
+                    "SELECT COUNT(*) FROM review_cards WHERE org_id = ? AND repo = ? AND status = 'pending'",
+                    (norm_org, repo),
+                ).fetchone()[0]
+                active_decisions = self._conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE org_id = ? AND repo = ? AND status = 'current'",
+                    (norm_org, repo),
+                ).fetchone()[0]
+                out.append(
+                    {
+                        "org_id": norm_org,
+                        "repo": repo,
+                        "description": proj["description"],
+                        "dev_workspace_label": proj["dev_workspace_label"],
+                        "prod_workspace_label": proj["prod_workspace_label"] if access["role"] == "owner" else None,
+                        "role": access["role"],
+                        "permissions": access["permissions"],
+                        "pending_reviews": int(pending_reviews),
+                        "current_decisions": int(active_decisions),
+                    }
+                )
+        return out
+
+    # ------------------------------------------------------------------
+    # Effective Access, Permissions & Team Roster
+    # ------------------------------------------------------------------
+
+    def resolve_effective_access(
+        self,
+        handle: str,
+        repo: str,
+        *,
+        org_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute live effective role and permission toggles for a user on a repository."""
+        norm_handle = normalize_handle(handle)
+        norm_repo = normalize_repo(repo)
+        with self._lock:
+            if org_id is not None:
+                norm_org = normalize_org_id(org_id)
+                proj_rows = self._conn.execute(
+                    "SELECT org_id, repo FROM projects WHERE org_id = ? AND repo = ?",
+                    (norm_org, norm_repo),
+                ).fetchall()
+            else:
+                proj_rows = self._conn.execute(
+                    """
+                    SELECT p.org_id, p.repo
+                    FROM projects p
+                    JOIN org_members m ON m.org_id = p.org_id
+                    WHERE p.repo = ? AND m.handle = ?
+                    ORDER BY p.created_at ASC
+                    """,
+                    (norm_repo, norm_handle),
+                ).fetchall()
+
+            if not proj_rows:
+                return {
+                    "allowed": False,
+                    "org_id": normalize_org_id(org_id) if org_id else None,
+                    "repo": norm_repo,
+                    "role": None,
+                    "permissions": {
+                        "acs_studio_kit": False,
+                        "dev_ledger_and_test_data": False,
+                        "publisher": False,
+                        "working_key_lease": False,
+                        "prod_data": False,
+                        "server_management": False,
+                    },
+                }
+
+            chosen_org = proj_rows[0]["org_id"]
+            member = self._conn.execute(
+                "SELECT base_role FROM org_members WHERE org_id = ? AND handle = ?",
+                (chosen_org, norm_handle),
+            ).fetchone()
+            if member is None:
+                return {
+                    "allowed": False,
+                    "org_id": chosen_org,
+                    "repo": norm_repo,
+                    "role": None,
+                    "permissions": {
+                        "acs_studio_kit": False,
+                        "dev_ledger_and_test_data": False,
+                        "publisher": False,
+                        "working_key_lease": False,
+                        "prod_data": False,
+                        "server_management": False,
+                    },
+                }
+
+            base_role = member["base_role"]
+            perm = self._conn.execute(
+                "SELECT * FROM project_permissions WHERE org_id = ? AND repo = ? AND handle = ?",
+                (chosen_org, norm_repo, norm_handle),
+            ).fetchone()
+
+            if base_role == "owner":
+                effective_role = "owner"
+            elif perm is not None and perm["role"] in VALID_ROLES and perm["role"] != "owner":
+                effective_role = perm["role"]
+            else:
+                effective_role = base_role
+
+            is_owner = effective_role == "owner"
+            is_reviewer = effective_role == "reviewer"
+            dev_ledger = True if is_owner else bool(perm and perm["dev_ledger_and_test_data"])
+            publisher = True if is_owner else (False if is_reviewer else bool(perm and perm["publisher"]))
+            working_lease = True if is_owner else bool(perm and perm["working_key_lease"])
+
+            return {
+                "allowed": True,
+                "org_id": chosen_org,
+                "repo": norm_repo,
+                "role": effective_role,
+                "permissions": {
+                    "acs_studio_kit": True,
+                    "dev_ledger_and_test_data": dev_ledger,
+                    "publisher": publisher,
+                    "working_key_lease": working_lease,
+                    "prod_data": is_owner,
+                    "server_management": is_owner,
+                },
+            }
+
+    def set_project_permissions(
+        self,
+        actor_handle: str,
+        org_id: str,
+        repo: str,
+        target_handle: str,
+        *,
+        dev_ledger_and_test_data: bool | None = None,
+        publisher: bool | None = None,
+        working_key_lease: bool | None = None,
+        role: str | None = None,
+    ) -> dict[str, Any]:
+        """Update per-project permission switches or project role for a teammate."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo)
+        norm_target = normalize_handle(target_handle)
+        if role is not None and role not in VALID_ROLES:
+            raise ValidationError("Unsupported role")
+
+        with self._lock:
+            actor = self._require_member(norm_org, norm_actor)
+            actor_role = actor["base_role"]
+            if ROLE_RANK[actor_role] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can update permissions")
+
+            self._require_project(norm_org, norm_repo)
+            target = self._require_member(norm_org, norm_target)
+            target_base_role = target["base_role"]
+
+            if target_base_role == "owner" and actor_role != "owner":
+                raise AuthorizationError("Admins cannot modify an owner's permissions")
+            if role == "owner" and actor_role != "owner":
+                raise AuthorizationError("Only an owner can grant the owner role")
+            if role == "owner" and target_base_role != "owner":
+                raise AuthorizationError("Cannot promote to organization owner via project switch")
+
+            existing = self._conn.execute(
+                "SELECT * FROM project_permissions WHERE org_id = ? AND repo = ? AND handle = ?",
+                (norm_org, norm_repo, norm_target),
+            ).fetchone()
+
+            cur_role = existing["role"] if existing is not None else None
+            cur_dev = bool(existing["dev_ledger_and_test_data"]) if existing is not None else False
+            cur_pub = bool(existing["publisher"]) if existing is not None else False
+            cur_lease = bool(existing["working_key_lease"]) if existing is not None else False
+
+            new_role = role if role is not None else cur_role
+            new_dev = bool(dev_ledger_and_test_data) if dev_ledger_and_test_data is not None else cur_dev
+            new_pub = bool(publisher) if publisher is not None else cur_pub
+            new_lease = bool(working_key_lease) if working_key_lease is not None else cur_lease
+
+            effective_role = "owner" if target_base_role == "owner" else (new_role or target_base_role)
+            if effective_role == "reviewer":
+                new_pub = False
+
+            ts = self.now()
+            self._conn.execute(
+                """
+                INSERT INTO project_permissions (
+                    org_id, repo, handle, role, dev_ledger_and_test_data, publisher, working_key_lease, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(org_id, repo, handle) DO UPDATE SET
+                    role = excluded.role,
+                    dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
+                    publisher = excluded.publisher,
+                    working_key_lease = excluded.working_key_lease,
+                    updated_at = excluded.updated_at
+                """,
+                (norm_org, norm_repo, norm_target, new_role, int(new_dev), int(new_pub), int(new_lease), ts),
+            )
+            self._audit(
+                norm_org,
+                norm_actor,
+                "permissions.updated",
+                f"{norm_repo}:{norm_target}",
+                {
+                    "role": effective_role,
+                    "dev_ledger_and_test_data": new_dev,
+                    "publisher": new_pub,
+                    "working_key_lease": new_lease,
+                },
+            )
+            self._conn.commit()
+        return self.resolve_effective_access(norm_target, norm_repo, org_id=norm_org)
+
+    def get_team_roster(
+        self,
+        actor_handle: str,
+        org_id: str,
+        *,
+        repo: str | None = None,
+    ) -> dict[str, Any]:
+        """Return organization members, per-project toggles, and pending invites."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo) if repo else None
+        with self._lock:
+            self._require_member(norm_org, norm_actor)
+            if norm_repo is not None:
+                self._require_project(norm_org, norm_repo)
+                project_list = [norm_repo]
+            else:
+                project_list = [
+                    r["repo"]
+                    for r in self._conn.execute(
+                        "SELECT repo FROM projects WHERE org_id = ? ORDER BY repo ASC",
+                        (norm_org,),
+                    ).fetchall()
+                ]
+
+            members = self._conn.execute(
+                "SELECT handle, email, base_role, joined_at FROM org_members WHERE org_id = ? ORDER BY joined_at ASC, handle ASC",
+                (norm_org,),
+            ).fetchall()
+            member_rows: list[dict[str, Any]] = []
+            for m in members:
+                per_project: dict[str, Any] = {}
+                for proj_repo in project_list:
+                    acc = self.resolve_effective_access(m["handle"], proj_repo, org_id=norm_org)
+                    per_project[proj_repo] = {
+                        "role": acc["role"],
+                        "permissions": acc["permissions"],
+                    }
+                member_rows.append(
+                    {
+                        "handle": m["handle"],
+                        "email": m["email"],
+                        "base_role": m["base_role"],
+                        "projects": per_project,
+                    }
+                )
+
+            invites_raw = self._conn.execute(
+                "SELECT * FROM invites WHERE org_id = ? AND status = 'pending' ORDER BY created_at DESC",
+                (norm_org,),
+            ).fetchall()
+            pending_invites: list[dict[str, Any]] = []
+            for inv in invites_raw:
+                repos = json.loads(inv["repos_json"])
+                if norm_repo is not None and norm_repo not in repos:
+                    continue
+                pending_invites.append(
+                    {
+                        "invite_id": inv["invite_id"],
+                        "target_kind": inv["target_kind"],
+                        "target_value": inv["target_value"],
+                        "repos": repos,
+                        "base_role": inv["base_role"],
+                        "dev_ledger_and_test_data": bool(inv["dev_ledger_and_test_data"]),
+                        "publisher": bool(inv["publisher"]),
+                        "working_key_lease": bool(inv["working_key_lease"]),
+                        "github_dispatched": bool(inv["github_dispatched"]),
+                        "created_by": inv["created_by"],
+                        "created_at": inv["created_at"],
+                    }
+                )
+        return {
+            "org_id": norm_org,
+            "filter_repo": norm_repo,
+            "members": member_rows,
+            "pending_invites": pending_invites,
+            "owner_only_boundaries": ["server_management", "prod_data", "root_keys"],
+        }
+
+    # ------------------------------------------------------------------
+    # Direct In-Dashboard Invites & Unified Sessions
+    # ------------------------------------------------------------------
+
+    def create_invite(
+        self,
+        actor_handle: str,
+        org_id: str,
+        github_handle_or_email: str,
+        repos: list[str],
+        *,
+        base_role: str = "collaborator",
+        dev_ledger_and_test_data: bool = False,
+        publisher: bool = False,
+        working_key_lease: bool = False,
+        github_inviter: Callable[[str, str], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Invite a teammate directly inside the dashboard and pre-arm project switches."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        target_kind, target_value = normalize_invite_target(github_handle_or_email)
+        if base_role not in ASSIGNABLE_INVITE_ROLES:
+            raise ValidationError("Invite role must be collaborator, reviewer, or admin")
+        if not isinstance(repos, list) or not repos:
+            raise ValidationError("At least one project repository must be selected")
+        norm_repos = sorted({normalize_repo(r) for r in repos})
+        if base_role == "reviewer":
+            publisher = False
+
+        with self._lock:
+            actor = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can invite teammates")
+            for repo in norm_repos:
+                self._require_project(norm_org, repo)
+
+            dispatched = False
+            if github_inviter is not None:
+                dispatched = all(bool(github_inviter(repo, target_value)) for repo in norm_repos)
+
+            ts = self.now()
+            invite_id = f"inv_{secrets.token_hex(8)}"
+
+            # Check if user is already an org member or holds an active signed-in session;
+            # if so, apply immediately and mark claimed.
+            existing_member = None
+            active_session = None
+            if target_kind == "handle":
+                existing_member = self._conn.execute(
+                    "SELECT handle FROM org_members WHERE org_id = ? AND handle = ?",
+                    (norm_org, target_value),
+                ).fetchone()
+                if existing_member is None:
+                    active_session = self._conn.execute(
+                        "SELECT handle, email FROM sessions WHERE handle = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+                        (target_value, ts),
+                    ).fetchone()
+            else:
+                existing_member = self._conn.execute(
+                    "SELECT handle FROM org_members WHERE org_id = ? AND email = ?",
+                    (norm_org, target_value),
+                ).fetchone()
+                if existing_member is None:
+                    active_session = self._conn.execute(
+                        "SELECT handle, email FROM sessions WHERE email = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+                        (target_value, ts),
+                    ).fetchone()
+
+            if existing_member is not None or active_session is not None:
+                member_handle = existing_member["handle"] if existing_member is not None else active_session["handle"]
+                if existing_member is None:
+                    member_email = active_session["email"]
+                    self._conn.execute(
+                        "INSERT INTO org_members (org_id, handle, email, base_role, joined_at) VALUES (?, ?, ?, ?, ?)",
+                        (norm_org, member_handle, member_email, base_role, ts),
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO invites (
+                        invite_id, org_id, target_kind, target_value, repos_json, base_role,
+                        dev_ledger_and_test_data, publisher, working_key_lease,
+                        status, github_dispatched, created_by, created_at, claimed_by, claimed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        invite_id,
+                        norm_org,
+                        target_kind,
+                        target_value,
+                        json.dumps(norm_repos),
+                        base_role,
+                        int(bool(dev_ledger_and_test_data)),
+                        int(bool(publisher)),
+                        int(bool(working_key_lease)),
+                        int(dispatched),
+                        norm_actor,
+                        ts,
+                        member_handle,
+                        ts,
+                    ),
+                )
+                for repo in norm_repos:
+                    if member_handle != self._require_org(norm_org)["owner_handle"]:
+                        self._conn.execute(
+                            """
+                            INSERT INTO project_permissions (
+                                org_id, repo, handle, role, dev_ledger_and_test_data, publisher, working_key_lease, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(org_id, repo, handle) DO UPDATE SET
+                                role = excluded.role,
+                                dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
+                                publisher = excluded.publisher,
+                                working_key_lease = excluded.working_key_lease,
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                norm_org,
+                                repo,
+                                member_handle,
+                                base_role,
+                                int(bool(dev_ledger_and_test_data)),
+                                int(bool(publisher)),
+                                int(bool(working_key_lease)),
+                                ts,
+                            ),
+                        )
+                status = "claimed"
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO invites (
+                        invite_id, org_id, target_kind, target_value, repos_json, base_role,
+                        dev_ledger_and_test_data, publisher, working_key_lease,
+                        status, github_dispatched, created_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                    """,
+                    (
+                        invite_id,
+                        norm_org,
+                        target_kind,
+                        target_value,
+                        json.dumps(norm_repos),
+                        base_role,
+                        int(bool(dev_ledger_and_test_data)),
+                        int(bool(publisher)),
+                        int(bool(working_key_lease)),
+                        int(dispatched),
+                        norm_actor,
+                        ts,
+                    ),
+                )
+                status = "pending"
+
+            self._audit(
+                norm_org,
+                norm_actor,
+                "invite.created",
+                target_value,
+                {
+                    "invite_id": invite_id,
+                    "repos": norm_repos,
+                    "base_role": base_role,
+                    "status": status,
+                    "github_dispatched": dispatched,
+                },
+            )
+            self._conn.commit()
+        return {
+            "invite_id": invite_id,
+            "org_id": norm_org,
+            "target_kind": target_kind,
+            "target_value": target_value,
+            "repos": norm_repos,
+            "base_role": base_role,
+            "dev_ledger_and_test_data": bool(dev_ledger_and_test_data),
+            "publisher": bool(publisher),
+            "working_key_lease": bool(working_key_lease),
+            "github_dispatched": dispatched,
+            "status": status,
+        }
+
+    def revoke_invite(self, actor_handle: str, org_id: str, invite_id: str) -> dict[str, Any]:
+        """Revoke a pending direct invite so it can no longer be claimed on sign-in."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        with self._lock:
+            actor = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can revoke invites")
+            row = self._conn.execute(
+                "SELECT * FROM invites WHERE invite_id = ? AND org_id = ?",
+                (invite_id.strip(), norm_org),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Invite not found in organization")
+            ts = self.now()
+            self._conn.execute(
+                "UPDATE invites SET status = 'revoked', revoked_at = ? WHERE invite_id = ?",
+                (ts, row["invite_id"]),
+            )
+            self._audit(norm_org, norm_actor, "invite.revoked", row["target_value"], {"invite_id": row["invite_id"]})
+            self._conn.commit()
+        return {"invite_id": row["invite_id"], "status": "revoked"}
+
+    def create_session(
+        self,
+        github_handle: str,
+        *,
+        email: str | None = None,
+        default_org_id: str | None = None,
+        ttl_seconds: int = 86400,
+    ) -> dict[str, Any]:
+        """Sign a user in, claim any matching pending direct invites, and issue `acs_sess_`."""
+        norm_handle = normalize_handle(github_handle)
+        norm_email = email.strip().lower() if isinstance(email, str) and email.strip() else None
+        if norm_email is not None and not _EMAIL_RE.match(norm_email):
+            raise ValidationError("Invalid email format")
+        if ttl_seconds < 1 or ttl_seconds > 604800:
+            raise ValidationError("Session TTL out of bounds")
+        norm_default_org = normalize_org_id(default_org_id) if default_org_id else None
+
+        raw_token = f"acs_sess_{secrets.token_urlsafe(24)}"
+        token_digest = hash_token(raw_token)
+        session_id = f"sess_{secrets.token_hex(8)}"
+        ts = self.now()
+        expires_at = ts + ttl_seconds
+
+        claimed: list[dict[str, Any]] = []
+        with self._lock:
+            # Claim all pending, unrevoked invites targeting this handle or email.
+            pending = self._conn.execute(
+                """
+                SELECT * FROM invites
+                WHERE status = 'pending'
+                  AND ((target_kind = 'handle' AND target_value = ?)
+                       OR (? IS NOT NULL AND target_kind = 'email' AND target_value = ?))
+                ORDER BY created_at ASC
+                """,
+                (norm_handle, norm_email, norm_email),
+            ).fetchall()
+
+            for inv in pending:
+                org_id = inv["org_id"]
+                repos = json.loads(inv["repos_json"])
+                existing_member = self._conn.execute(
+                    "SELECT base_role FROM org_members WHERE org_id = ? AND handle = ?",
+                    (org_id, norm_handle),
+                ).fetchone()
+                if existing_member is None:
+                    self._conn.execute(
+                        "INSERT INTO org_members (org_id, handle, email, base_role, joined_at) VALUES (?, ?, ?, ?, ?)",
+                        (org_id, norm_handle, norm_email, inv["base_role"], ts),
+                    )
+                for repo in repos:
+                    self._conn.execute(
+                        """
+                        INSERT INTO project_permissions (
+                            org_id, repo, handle, role, dev_ledger_and_test_data, publisher, working_key_lease, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(org_id, repo, handle) DO UPDATE SET
+                            role = excluded.role,
+                            dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
+                            publisher = excluded.publisher,
+                            working_key_lease = excluded.working_key_lease,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            org_id,
+                            repo,
+                            norm_handle,
+                            inv["base_role"],
+                            inv["dev_ledger_and_test_data"],
+                            inv["publisher"],
+                            inv["working_key_lease"],
+                            ts,
+                        ),
+                    )
+                self._conn.execute(
+                    "UPDATE invites SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE invite_id = ?",
+                    (norm_handle, ts, inv["invite_id"]),
+                )
+                self._audit(
+                    org_id,
+                    norm_handle,
+                    "invite.claimed",
+                    norm_handle,
+                    {"invite_id": inv["invite_id"], "repos": repos, "base_role": inv["base_role"]},
+                )
+                claimed.append({"invite_id": inv["invite_id"], "org_id": org_id, "repos": repos})
+
+            self._conn.execute(
+                """
+                INSERT INTO sessions (session_id, token_hash, handle, email, default_org_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, token_digest, norm_handle, norm_email, norm_default_org, ts, expires_at),
+            )
+            self._conn.commit()
+
+        orgs = self.list_user_orgs(norm_handle)
+        return {
+            "session_id": session_id,
+            "session_token": raw_token,
+            "user": {"handle": norm_handle, "email": norm_email},
+            "orgs": orgs,
+            "claimed_invites": claimed,
+            "expires_at": expires_at,
+        }
+
+    def resolve_session(self, raw_token: str) -> dict[str, Any]:
+        """Resolve a live unrevoked, unexpired `acs_sess_` token."""
+        token = (raw_token or "").strip()
+        if not token.startswith("acs_sess_"):
+            raise AuthenticationError("Invalid session token format")
+        digest = hash_token(token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE token_hash = ?",
+                (digest,),
+            ).fetchone()
+            if row is None or not hmac.compare_digest(row["token_hash"], digest):
+                raise AuthenticationError("Session not found")
+            if row["revoked_at"] is not None:
+                raise AuthenticationError("Session has been revoked")
+            if self.now() >= float(row["expires_at"]):
+                raise AuthenticationError("Session has expired")
+            handle = row["handle"]
+            email = row["email"]
+            default_org = row["default_org_id"]
+        return {
+            "session_id": row["session_id"],
+            "handle": handle,
+            "email": email,
+            "default_org_id": default_org,
+            "orgs": self.list_user_orgs(handle),
+        }
+
+    def revoke_session(self, raw_token: str) -> bool:
+        """Immediately revoke a session token across web and `/mcp`."""
+        token = (raw_token or "").strip()
+        if not token.startswith("acs_sess_"):
+            return False
+        digest = hash_token(token)
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+                (self.now(), digest),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Connected AI Apps, Reviews, Decisions & Audit
+    # ------------------------------------------------------------------
+
+    def upsert_connected_app(self, handle: str, app_name: str, status: str) -> dict[str, Any]:
+        """Track an AI coding app connection status for a teammate."""
+        norm_handle = normalize_handle(handle)
+        clean_app = (app_name or "").strip()
+        if not clean_app:
+            raise ValidationError("App name is required")
+        if status not in VALID_APP_STATUSES:
+            raise ValidationError("Invalid connected app status")
+        ts = self.now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO connected_apps (handle, app_name, status, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(handle, app_name) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (norm_handle, clean_app, status, ts),
+            )
+            self._conn.commit()
+        return {"handle": norm_handle, "app_name": clean_app, "status": status, "updated_at": ts}
+
+    def list_connected_apps(self, handle: str) -> list[dict[str, Any]]:
+        """List connected AI coding app statuses for a user."""
+        norm_handle = normalize_handle(handle)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT app_name, status, updated_at FROM connected_apps WHERE handle = ? ORDER BY app_name ASC",
+                (norm_handle,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_review_card(
+        self,
+        actor_handle: str,
+        org_id: str,
+        repo: str,
+        *,
+        title: str,
+        harness: str,
+        summary: str,
+        checks: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Create a plain visual pull-request review card in a project."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo)
+        if not title.strip():
+            raise ValidationError("Review title is required")
+        with self._lock:
+            access = self.resolve_effective_access(norm_actor, norm_repo, org_id=norm_org)
+            if not access["allowed"]:
+                raise AuthorizationError("Caller has no access to this project")
+            if access["role"] == "reviewer":
+                raise AuthorizationError("Reviewers cannot open code review cards")
+            review_id = f"rev_{secrets.token_hex(6)}"
+            ts = self.now()
+            checks_list = checks if checks is not None else [
+                {"name": "Lint", "status": "passed"},
+                {"name": "Tests", "status": "passed"},
+                {"name": "Visual Check", "status": "passed"},
+            ]
+            self._conn.execute(
+                """
+                INSERT INTO review_cards (
+                    review_id, org_id, repo, title, author_handle, harness, summary,
+                    checks_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    review_id,
+                    norm_org,
+                    norm_repo,
+                    title.strip(),
+                    norm_actor,
+                    (harness or "Antigravity").strip(),
+                    summary.strip(),
+                    json.dumps(checks_list),
+                    ts,
+                    ts,
+                ),
+            )
+            self._audit(norm_org, norm_actor, "review.created", f"{norm_repo}:{review_id}", {"title": title.strip()})
+            self._conn.commit()
+        return {
+            "review_id": review_id,
+            "org_id": norm_org,
+            "repo": norm_repo,
+            "title": title.strip(),
+            "author_handle": norm_actor,
+            "harness": (harness or "Antigravity").strip(),
+            "summary": summary.strip(),
+            "checks": checks_list,
+            "status": "pending",
+        }
+
+    def list_review_cards(self, actor_handle: str, org_id: str, repo: str) -> list[dict[str, Any]]:
+        """List plain visual review cards for a project."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo)
+        with self._lock:
+            access = self.resolve_effective_access(norm_actor, norm_repo, org_id=norm_org)
+            if not access["allowed"]:
+                raise AuthorizationError("Caller has no access to this project")
+            rows = self._conn.execute(
+                "SELECT * FROM review_cards WHERE org_id = ? AND repo = ? ORDER BY created_at DESC",
+                (norm_org, norm_repo),
+            ).fetchall()
+        return [
+            {
+                "review_id": r["review_id"],
+                "org_id": r["org_id"],
+                "repo": r["repo"],
+                "title": r["title"],
+                "author_handle": r["author_handle"],
+                "harness": r["harness"],
+                "summary": r["summary"],
+                "checks": json.loads(r["checks_json"]),
+                "status": r["status"],
+                "decided_by": r["decided_by"],
+                "decision_note": r["decision_note"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def decide_review_card(
+        self,
+        actor_handle: str,
+        org_id: str,
+        repo: str,
+        review_id: str,
+        *,
+        decision: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Record a review verdict while keeping merge approval restricted to owners/admins."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo)
+        if decision not in VALID_REVIEW_DECISIONS:
+            raise ValidationError("Invalid review decision")
+        with self._lock:
+            access = self.resolve_effective_access(norm_actor, norm_repo, org_id=norm_org)
+            if not access["allowed"]:
+                raise AuthorizationError("Caller has no access to this project")
+            if decision == "approve_and_merge" and ROLE_RANK[access["role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can approve and merge")
+            row = self._conn.execute(
+                "SELECT * FROM review_cards WHERE review_id = ? AND org_id = ? AND repo = ?",
+                (review_id.strip(), norm_org, norm_repo),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Review card not found")
+            new_status = {
+                "approve_and_merge": "merged",
+                "approve_visual": "visually_approved",
+                "request_changes": "changes_requested",
+            }[decision]
+            ts = self.now()
+            self._conn.execute(
+                """
+                UPDATE review_cards
+                SET status = ?, decided_by = ?, decision_note = ?, updated_at = ?
+                WHERE review_id = ?
+                """,
+                (new_status, norm_actor, note.strip(), ts, row["review_id"]),
+            )
+            self._audit(
+                norm_org,
+                norm_actor,
+                "review.decided",
+                f"{norm_repo}:{row['review_id']}",
+                {"decision": decision, "status": new_status},
+            )
+            self._conn.commit()
+        return {
+            "review_id": row["review_id"],
+            "status": new_status,
+            "decided_by": norm_actor,
+            "decision_note": note.strip(),
+        }
+
+    def record_decision(
+        self,
+        actor_handle: str,
+        org_id: str,
+        repo: str,
+        *,
+        title: str,
+        rationale: str = "",
+        source: str = "chat_summary",
+        supersedes_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a current decision and optionally mark an older project decision superseded."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo)
+        if not title.strip():
+            raise ValidationError("Decision title is required")
+        with self._lock:
+            access = self.resolve_effective_access(norm_actor, norm_repo, org_id=norm_org)
+            if not access["allowed"]:
+                raise AuthorizationError("Caller has no access to this project")
+            if access["role"] == "reviewer":
+                raise AuthorizationError("Reviewers cannot record architectural decisions")
+            sup_clean = supersedes_id.strip() if isinstance(supersedes_id, str) and supersedes_id.strip() else None
+            if sup_clean is not None:
+                prev = self._conn.execute(
+                    "SELECT decision_id FROM decisions WHERE decision_id = ? AND org_id = ? AND repo = ?",
+                    (sup_clean, norm_org, norm_repo),
+                ).fetchone()
+                if prev is None:
+                    raise NotFoundError("Superseded decision not found in project")
+                self._conn.execute(
+                    "UPDATE decisions SET status = 'superseded' WHERE decision_id = ?",
+                    (sup_clean,),
+                )
+            decision_id = f"dec_{secrets.token_hex(6)}"
+            ts = self.now()
+            self._conn.execute(
+                """
+                INSERT INTO decisions (
+                    decision_id, org_id, repo, title, rationale, source, status, supersedes_id, created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'current', ?, ?, ?)
+                """,
+                (decision_id, norm_org, norm_repo, title.strip(), rationale.strip(), source.strip(), sup_clean, norm_actor, ts),
+            )
+            self._audit(
+                norm_org,
+                norm_actor,
+                "decision.recorded",
+                f"{norm_repo}:{decision_id}",
+                {"supersedes_id": sup_clean},
+            )
+            self._conn.commit()
+        return {
+            "decision_id": decision_id,
+            "org_id": norm_org,
+            "repo": norm_repo,
+            "title": title.strip(),
+            "rationale": rationale.strip(),
+            "source": source.strip(),
+            "status": "current",
+            "supersedes_id": sup_clean,
+        }
+
+    def list_decisions(self, actor_handle: str, org_id: str, repo: str) -> list[dict[str, Any]]:
+        """List current and superseded decisions for a project."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        norm_repo = normalize_repo(repo)
+        with self._lock:
+            access = self.resolve_effective_access(norm_actor, norm_repo, org_id=norm_org)
+            if not access["allowed"]:
+                raise AuthorizationError("Caller has no access to this project")
+            rows = self._conn.execute(
+                "SELECT * FROM decisions WHERE org_id = ? AND repo = ? ORDER BY created_at DESC",
+                (norm_org, norm_repo),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_audit_events(self, actor_handle: str, org_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return recent audit events for an organization (`owner` or `admin` only)."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        capped = max(1, min(int(limit), 500))
+        with self._lock:
+            member = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[member["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can view the audit log")
+            rows = self._conn.execute(
+                "SELECT * FROM audit_events WHERE org_id = ? ORDER BY event_id DESC LIMIT ?",
+                (norm_org, capped),
+            ).fetchall()
+        return [
+            {
+                "event_id": r["event_id"],
+                "org_id": r["org_id"],
+                "actor_handle": r["actor_handle"],
+                "action": r["action"],
+                "target": r["target"],
+                "detail": json.loads(r["detail_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
