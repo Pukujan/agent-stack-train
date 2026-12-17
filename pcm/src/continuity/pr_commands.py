@@ -18,6 +18,18 @@ from . import pr_assets, pr_check, pr_review, verification_receipt
 from .pr_card import check_pr_card
 from .pr_issue import plain_steps
 
+STRICT_ADVISORY_CODES = frozenset({
+    "ci-pending",
+    "kind-mismatch",
+    "unrelated-files",
+    "claim-file-missing",
+    "claim-name-missing",
+    "claim-tests-missing",
+    "claim-docs-missing",
+    "receipt-unconfirmed",
+    "issue-closed",
+})
+
 
 def add_card_arguments(parser: argparse.ArgumentParser) -> None:
     """Extra `pr-check` inputs for the card warnings; all optional."""
@@ -154,7 +166,10 @@ def _review(args: argparse.Namespace) -> int:
         if strict:
             body = str(data["pr"].get("body") or "")
             shape_errors, _ = pr_check.check_pr_body(body)
-            blocking = [f for f in review.all_findings() if f.code != "ci-pending"]
+            blocking = [
+                f for f in review.all_findings()
+                if f.code not in STRICT_ADVISORY_CODES
+            ]
             if blocking or shape_errors:
                 for err in shape_errors:
                     print(f"STRICT PR-SHAPE ERROR: {err}")

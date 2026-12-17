@@ -260,6 +260,29 @@ class ReviewCommandTests(unittest.TestCase):
                 good_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(good_path), "--strict"])
         self.assertEqual((weak_code, missing_code, good_code), (1, 1, 0))
 
+    def test_strict_review_allows_advisories_and_blocks_failures(self) -> None:
+        base = load_case("good-small-fix")["data"]
+        base["issues"]["12"]["labels"] = [{"name": "proposal"}]
+        base["issues"]["12"]["state"] = "closed"
+        base["pr"]["title"] = "docs: update README overview"
+        base["files"] = [{"path": "README.md", "patch": "@@ -1 +1 @@\n-a\n+b"}]
+        base["checks"].append({"name": "Extra check", "status": "in_progress", "conclusion": None})
+        blocked_data = load_case("good-small-fix")["data"]
+        blocked_data["pr"]["body"] = blocked_data["pr"]["body"].replace(
+            "| **Written by** | an agent for @jliu7: Claude Sonnet in Claude Code |",
+            "| **Written by** | teammate |",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            advisory_path = Path(tmp) / "advisory.json"
+            advisory_path.write_text(json.dumps(base), encoding="utf-8")
+            blocked_path = Path(tmp) / "blocked.json"
+            blocked_path.write_text(json.dumps(blocked_data), encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                adv_rc = main(["pr-review", "--repo", "acme/map", "--from-json", str(advisory_path), "--strict"])
+                blk_rc = main(["pr-review", "--repo", "acme/map", "--from-json", str(blocked_path), "--strict"])
+        self.assertEqual((adv_rc, blk_rc), (0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()
