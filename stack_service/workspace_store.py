@@ -28,6 +28,8 @@ ROLE_RANK: dict[str, int] = {
 VALID_ROLES = frozenset(ROLE_RANK.keys())
 ASSIGNABLE_INVITE_ROLES = frozenset({"reviewer", "collaborator", "admin"})
 VALID_LANES = frozenset({"dev_test", "prod"})
+VALID_LEASE_ACTIONS = ("read", "write", "edit", "delete")
+VALID_LEASE_ACTION_SET = frozenset(VALID_LEASE_ACTIONS)
 VALID_REVIEW_DECISIONS = frozenset({"approve_and_merge", "approve_visual", "request_changes"})
 VALID_APP_STATUSES = frozenset({"connected", "not_linked", "revoked"})
 
@@ -35,6 +37,62 @@ _HANDLE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,37}[a-z0-9])?$")
 _EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
 _ORG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_LEASE_COL_PATTERN_RE = re.compile(r"^(?:\*|[a-z0-9][a-z0-9_.-]{0,62}\*?)$")
+
+
+def _normalize_lease_actions(
+    raw: Any,
+    *,
+    is_reviewer: bool = False,
+    default: tuple[str, ...] = VALID_LEASE_ACTIONS,
+) -> list[str]:
+    """Validate per-member or group lease actions; reviewers stay strictly read-only."""
+    if is_reviewer:
+        return ["read"]
+    if raw is None:
+        return sorted(default)
+    if not isinstance(raw, (list, tuple, set)):
+        raise ValidationError("Lease actions must be a list of actions")
+    cleaned = sorted({str(item or "").strip().lower() for item in raw if str(item or "").strip()})
+    if not cleaned:
+        raise ValidationError("At least one lease action is required")
+    if any(act not in VALID_LEASE_ACTION_SET for act in cleaned):
+        raise ValidationError("Lease actions may only include read, write, edit, or delete")
+    return cleaned
+
+
+def _normalize_lease_collections(raw: Any, *, default_all: bool = True) -> list[str]:
+    """Validate per-member or group collection allowlist patterns (`*`, slug, or `prefix_*`)."""
+    if raw is None:
+        return ["*"] if default_all else []
+    if isinstance(raw, str):
+        parts = [part.strip().lower() for part in raw.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        parts = [str(item or "").strip().lower() for item in raw]
+    else:
+        raise ValidationError("Lease collections must be a comma-separated string or list")
+    cleaned = [p for p in parts if p]
+    if not cleaned:
+        raise ValidationError("At least one collection pattern or * is required")
+    for pat in cleaned:
+        if ".." in pat or "/" in pat or "\\" in pat or "%" in pat or not _LEASE_COL_PATTERN_RE.match(pat):
+            raise ValidationError(f"Invalid collection pattern: {pat}")
+    if "*" in cleaned:
+        return ["*"]
+    return sorted(set(cleaned))
+
+
+def _normalize_lease_ttl(raw: Any, *, default: int = 3600) -> int:
+    """Validate auto-lease lifetime in seconds (1 minute to 24 hours)."""
+    if raw is None or raw == "":
+        return default
+    try:
+        ttl = int(raw)
+    except (TypeError, ValueError):
+        raise ValidationError("Lease lifetime must be an integer number of seconds") from None
+    if ttl < 60 or ttl > 86400:
+        raise ValidationError("Lease lifetime must be between 60 and 86400 seconds")
+    return ttl
 
 
 def _has_repo_scope(scopes: str) -> bool:
@@ -168,15 +226,38 @@ def _schema_sql() -> str:
         FOREIGN KEY (org_id) REFERENCES organizations(org_id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS scope_groups (
+        group_id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        base_role TEXT NOT NULL DEFAULT 'collaborator',
+        dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 1,
+        live_app_data INTEGER NOT NULL DEFAULT 0,
+        publisher INTEGER NOT NULL DEFAULT 0,
+        working_key_lease INTEGER NOT NULL DEFAULT 1,
+        lease_actions_json TEXT NOT NULL DEFAULT '["read","write","edit"]',
+        lease_collections_json TEXT NOT NULL DEFAULT '["*"]',
+        lease_ttl_seconds INTEGER NOT NULL DEFAULT 3600,
+        created_by TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        FOREIGN KEY (org_id) REFERENCES organizations(org_id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS project_permissions (
         org_id TEXT NOT NULL,
         repo TEXT NOT NULL,
         handle TEXT NOT NULL,
         role TEXT,
+        group_id TEXT,
         dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0,
         live_app_data INTEGER NOT NULL DEFAULT 0,
         publisher INTEGER NOT NULL DEFAULT 0,
         working_key_lease INTEGER NOT NULL DEFAULT 0,
+        lease_actions_json TEXT NOT NULL DEFAULT '["read","write","edit","delete"]',
+        lease_collections_json TEXT NOT NULL DEFAULT '["*"]',
+        lease_ttl_seconds INTEGER NOT NULL DEFAULT 3600,
         updated_at REAL NOT NULL,
         PRIMARY KEY (org_id, repo, handle),
         FOREIGN KEY (org_id, repo) REFERENCES projects(org_id, repo) ON DELETE CASCADE
@@ -189,10 +270,14 @@ def _schema_sql() -> str:
         target_value TEXT NOT NULL,
         repos_json TEXT NOT NULL,
         base_role TEXT NOT NULL,
+        group_id TEXT,
         dev_ledger_and_test_data INTEGER NOT NULL DEFAULT 0,
         live_app_data INTEGER NOT NULL DEFAULT 0,
         publisher INTEGER NOT NULL DEFAULT 0,
         working_key_lease INTEGER NOT NULL DEFAULT 0,
+        lease_actions_json TEXT NOT NULL DEFAULT '["read","write","edit","delete"]',
+        lease_collections_json TEXT NOT NULL DEFAULT '["*"]',
+        lease_ttl_seconds INTEGER NOT NULL DEFAULT 3600,
         status TEXT NOT NULL,
         github_dispatched INTEGER NOT NULL DEFAULT 0,
         created_by TEXT NOT NULL,
@@ -325,6 +410,20 @@ class WorkspaceStore:
                 cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "live_app_data" not in cols:
                     self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN live_app_data INTEGER NOT NULL DEFAULT 0")
+                if "group_id" not in cols:
+                    self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN group_id TEXT")
+                if "lease_actions_json" not in cols:
+                    self._conn.execute(
+                        f"""ALTER TABLE {tbl} ADD COLUMN lease_actions_json TEXT NOT NULL DEFAULT '["read","write","edit","delete"]'"""
+                    )
+                if "lease_collections_json" not in cols:
+                    self._conn.execute(
+                        f"""ALTER TABLE {tbl} ADD COLUMN lease_collections_json TEXT NOT NULL DEFAULT '["*"]'"""
+                    )
+                if "lease_ttl_seconds" not in cols:
+                    self._conn.execute(
+                        f"ALTER TABLE {tbl} ADD COLUMN lease_ttl_seconds INTEGER NOT NULL DEFAULT 3600"
+                    )
             sess_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "github_access_token" not in sess_cols:
                 self._conn.execute("ALTER TABLE sessions ADD COLUMN github_access_token TEXT")
@@ -611,6 +710,9 @@ class WorkspaceStore:
                     "org_id": normalize_org_id(org_id) if org_id else None,
                     "repo": norm_repo,
                     "role": None,
+                    "group_id": None,
+                    "group_name": None,
+                    "lease_policy": {"actions": [], "collections": [], "ttl_seconds": 3600},
                     "permissions": {
                         "acs_studio_kit": False,
                         "dev_ledger_and_test_data": False,
@@ -633,6 +735,9 @@ class WorkspaceStore:
                     "org_id": chosen_org,
                     "repo": norm_repo,
                     "role": None,
+                    "group_id": None,
+                    "group_name": None,
+                    "lease_policy": {"actions": [], "collections": [], "ttl_seconds": 3600},
                     "permissions": {
                         "acs_studio_kit": False,
                         "dev_ledger_and_test_data": False,
@@ -650,25 +755,75 @@ class WorkspaceStore:
                 (chosen_org, norm_repo, norm_handle),
             ).fetchone()
 
+            group_row = None
+            if base_role != "owner" and perm is not None and perm["group_id"]:
+                group_row = self._conn.execute(
+                    "SELECT * FROM scope_groups WHERE group_id = ? AND org_id = ?",
+                    (perm["group_id"], chosen_org),
+                ).fetchone()
+
             if base_role == "owner":
                 effective_role = "owner"
-            elif perm is not None and perm["role"] in VALID_ROLES and perm["role"] != "owner":
-                effective_role = perm["role"]
+                dev_ledger = True
+                live_app = True
+                publisher = True
+                working_lease = True
+                group_id = None
+                group_name = None
+                lease_policy = {
+                    "actions": list(VALID_LEASE_ACTIONS),
+                    "collections": ["*"],
+                    "ttl_seconds": 3600,
+                }
+            elif group_row is not None:
+                raw_role = group_row["base_role"]
+                effective_role = raw_role if raw_role in ASSIGNABLE_INVITE_ROLES else base_role
+                is_reviewer = effective_role == "reviewer"
+                dev_ledger = bool(group_row["dev_ledger_and_test_data"])
+                live_app = False if is_reviewer else bool(group_row["live_app_data"])
+                publisher = False if is_reviewer else bool(group_row["publisher"])
+                working_lease = bool(group_row["working_key_lease"])
+                group_id = group_row["group_id"]
+                group_name = group_row["name"]
+                lease_policy = {
+                    "actions": _normalize_lease_actions(
+                        json.loads(group_row["lease_actions_json"]),
+                        is_reviewer=is_reviewer,
+                    ),
+                    "collections": _normalize_lease_collections(json.loads(group_row["lease_collections_json"])),
+                    "ttl_seconds": _normalize_lease_ttl(group_row["lease_ttl_seconds"]),
+                }
             else:
-                effective_role = base_role
+                if perm is not None and perm["role"] in VALID_ROLES and perm["role"] != "owner":
+                    effective_role = perm["role"]
+                else:
+                    effective_role = base_role
+                is_reviewer = effective_role == "reviewer"
+                dev_ledger = bool(perm and perm["dev_ledger_and_test_data"])
+                live_app = False if is_reviewer else bool(perm and perm["live_app_data"])
+                publisher = False if is_reviewer else bool(perm and perm["publisher"])
+                working_lease = bool(perm and perm["working_key_lease"])
+                group_id = None
+                group_name = None
+                raw_actions = json.loads(perm["lease_actions_json"]) if perm is not None else list(VALID_LEASE_ACTIONS)
+                raw_cols = json.loads(perm["lease_collections_json"]) if perm is not None else ["*"]
+                raw_ttl = perm["lease_ttl_seconds"] if perm is not None else 3600
+                lease_policy = {
+                    "actions": _normalize_lease_actions(raw_actions, is_reviewer=is_reviewer),
+                    "collections": _normalize_lease_collections(raw_cols),
+                    "ttl_seconds": _normalize_lease_ttl(raw_ttl),
+                }
 
             is_owner = effective_role == "owner"
-            is_reviewer = effective_role == "reviewer"
-            dev_ledger = True if is_owner else bool(perm and perm["dev_ledger_and_test_data"])
-            live_app = True if is_owner else (False if is_reviewer else bool(perm and perm["live_app_data"]))
-            publisher = True if is_owner else (False if is_reviewer else bool(perm and perm["publisher"]))
-            working_lease = True if is_owner else bool(perm and perm["working_key_lease"])
 
             return {
                 "allowed": True,
                 "org_id": chosen_org,
                 "repo": norm_repo,
                 "role": effective_role,
+                "group_id": group_id,
+                "group_name": group_name,
+                "lease_policy": lease_policy,
                 "permissions": {
                     "acs_studio_kit": True,
                     "dev_ledger_and_test_data": dev_ledger,
@@ -679,6 +834,264 @@ class WorkspaceStore:
                     "server_management": is_owner,
                 },
             }
+
+    # ------------------------------------------------------------------
+    # Saved Team Groups & Per-Member Scopes
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _serialize_scope_group(row: sqlite3.Row) -> dict[str, Any]:
+        is_reviewer = row["base_role"] == "reviewer"
+        return {
+            "group_id": row["group_id"],
+            "org_id": row["org_id"],
+            "name": row["name"],
+            "description": row["description"],
+            "base_role": row["base_role"],
+            "dev_ledger_and_test_data": bool(row["dev_ledger_and_test_data"]),
+            "live_app_data": False if is_reviewer else bool(row["live_app_data"]),
+            "publisher": False if is_reviewer else bool(row["publisher"]),
+            "working_key_lease": bool(row["working_key_lease"]),
+            "lease_policy": {
+                "actions": _normalize_lease_actions(
+                    json.loads(row["lease_actions_json"]),
+                    is_reviewer=is_reviewer,
+                ),
+                "collections": _normalize_lease_collections(json.loads(row["lease_collections_json"])),
+                "ttl_seconds": _normalize_lease_ttl(row["lease_ttl_seconds"]),
+            },
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_scope_groups(self, actor_handle: str, org_id: str) -> list[dict[str, Any]]:
+        """List saved team groups visible to members of the organization."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        with self._lock:
+            self._require_member(norm_org, norm_actor)
+            rows = self._conn.execute(
+                "SELECT * FROM scope_groups WHERE org_id = ? ORDER BY created_at ASC, name ASC",
+                (norm_org,),
+            ).fetchall()
+        return [self._serialize_scope_group(r) for r in rows]
+
+    def create_scope_group(
+        self,
+        actor_handle: str,
+        org_id: str,
+        name: str,
+        *,
+        description: str = "",
+        base_role: str = "collaborator",
+        dev_ledger_and_test_data: bool = True,
+        live_app_data: bool = False,
+        publisher: bool = False,
+        working_key_lease: bool = True,
+        lease_actions: Any = ("read", "write", "edit"),
+        lease_collections: Any = ("*",),
+        lease_ttl_seconds: int = 3600,
+    ) -> dict[str, Any]:
+        """Create a saved team scope group in an organization."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        clean_name = (name or "").strip()
+        if not clean_name or len(clean_name) > 80:
+            raise ValidationError("Group name must be between 1 and 80 characters")
+        if base_role not in ASSIGNABLE_INVITE_ROLES:
+            raise ValidationError("Group role must be collaborator, reviewer, or admin")
+        is_reviewer = base_role == "reviewer"
+        if is_reviewer:
+            live_app_data = False
+            publisher = False
+        norm_actions = _normalize_lease_actions(lease_actions, is_reviewer=is_reviewer)
+        norm_cols = _normalize_lease_collections(lease_collections)
+        norm_ttl = _normalize_lease_ttl(lease_ttl_seconds)
+
+        with self._lock:
+            actor = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can create team groups")
+            if live_app_data and actor["base_role"] != "owner":
+                raise AuthorizationError("Only an organization owner can create a group with live app data access")
+            ts = self.now()
+            group_id = f"grp_{secrets.token_hex(6)}"
+            self._conn.execute(
+                """
+                INSERT INTO scope_groups (
+                    group_id, org_id, name, description, base_role,
+                    dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
+                    lease_actions_json, lease_collections_json, lease_ttl_seconds,
+                    created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    group_id,
+                    norm_org,
+                    clean_name,
+                    (description or "").strip(),
+                    base_role,
+                    int(bool(dev_ledger_and_test_data)),
+                    int(bool(live_app_data)),
+                    int(bool(publisher)),
+                    int(bool(working_key_lease)),
+                    json.dumps(norm_actions),
+                    json.dumps(norm_cols),
+                    norm_ttl,
+                    norm_actor,
+                    ts,
+                    ts,
+                ),
+            )
+            self._audit(
+                norm_org,
+                norm_actor,
+                "scope_group.created",
+                group_id,
+                {"name": clean_name, "base_role": base_role, "actions": norm_actions, "collections": norm_cols},
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM scope_groups WHERE group_id = ?", (group_id,)).fetchone()
+        return self._serialize_scope_group(row)
+
+    def update_scope_group(
+        self,
+        actor_handle: str,
+        org_id: str,
+        group_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        base_role: str | None = None,
+        dev_ledger_and_test_data: bool | None = None,
+        live_app_data: bool | None = None,
+        publisher: bool | None = None,
+        working_key_lease: bool | None = None,
+        lease_actions: Any = None,
+        lease_collections: Any = None,
+        lease_ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Update a saved team group; changes take effect immediately for all members in it."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        clean_gid = (group_id or "").strip()
+        if base_role is not None and base_role not in ASSIGNABLE_INVITE_ROLES:
+            raise ValidationError("Group role must be collaborator, reviewer, or admin")
+
+        with self._lock:
+            actor = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can edit team groups")
+            existing = self._conn.execute(
+                "SELECT * FROM scope_groups WHERE group_id = ? AND org_id = ?",
+                (clean_gid, norm_org),
+            ).fetchone()
+            if existing is None:
+                raise NotFoundError("Team group not found in organization")
+
+            if bool(existing["live_app_data"]) and actor["base_role"] != "owner":
+                raise AuthorizationError("Only an organization owner can modify a live app data group")
+            if live_app_data is not None and bool(live_app_data) and actor["base_role"] != "owner":
+                raise AuthorizationError("Only an organization owner can grant live app data access")
+
+            new_name = existing["name"] if name is None else name.strip()
+            if not new_name or len(new_name) > 80:
+                raise ValidationError("Group name must be between 1 and 80 characters")
+            new_desc = existing["description"] if description is None else description.strip()
+            new_role = existing["base_role"] if base_role is None else base_role
+            is_reviewer = new_role == "reviewer"
+
+            new_dev = bool(existing["dev_ledger_and_test_data"]) if dev_ledger_and_test_data is None else bool(dev_ledger_and_test_data)
+            new_live = False if is_reviewer else (bool(existing["live_app_data"]) if live_app_data is None else bool(live_app_data))
+            new_pub = False if is_reviewer else (bool(existing["publisher"]) if publisher is None else bool(publisher))
+            new_lease = bool(existing["working_key_lease"]) if working_key_lease is None else bool(working_key_lease)
+            new_actions = _normalize_lease_actions(
+                json.loads(existing["lease_actions_json"]) if lease_actions is None else lease_actions,
+                is_reviewer=is_reviewer,
+            )
+            new_cols = _normalize_lease_collections(
+                json.loads(existing["lease_collections_json"]) if lease_collections is None else lease_collections
+            )
+            new_ttl = _normalize_lease_ttl(
+                existing["lease_ttl_seconds"] if lease_ttl_seconds is None else lease_ttl_seconds
+            )
+            ts = self.now()
+            self._conn.execute(
+                """
+                UPDATE scope_groups
+                SET name = ?, description = ?, base_role = ?,
+                    dev_ledger_and_test_data = ?, live_app_data = ?, publisher = ?, working_key_lease = ?,
+                    lease_actions_json = ?, lease_collections_json = ?, lease_ttl_seconds = ?, updated_at = ?
+                WHERE group_id = ? AND org_id = ?
+                """,
+                (
+                    new_name,
+                    new_desc,
+                    new_role,
+                    int(new_dev),
+                    int(new_live),
+                    int(new_pub),
+                    int(new_lease),
+                    json.dumps(new_actions),
+                    json.dumps(new_cols),
+                    new_ttl,
+                    ts,
+                    clean_gid,
+                    norm_org,
+                ),
+            )
+            self._audit(
+                norm_org,
+                norm_actor,
+                "scope_group.updated",
+                clean_gid,
+                {"name": new_name, "base_role": new_role, "actions": new_actions, "collections": new_cols},
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM scope_groups WHERE group_id = ?", (clean_gid,)).fetchone()
+        return self._serialize_scope_group(updated)
+
+    def delete_scope_group(self, actor_handle: str, org_id: str, group_id: str) -> dict[str, Any]:
+        """Delete a saved team group and fail-closed revoke switches for teammates assigned to it."""
+        norm_actor = normalize_handle(actor_handle)
+        norm_org = normalize_org_id(org_id)
+        clean_gid = (group_id or "").strip()
+        with self._lock:
+            actor = self._require_member(norm_org, norm_actor)
+            if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
+                raise AuthorizationError("Only owners or admins can delete team groups")
+            existing = self._conn.execute(
+                "SELECT * FROM scope_groups WHERE group_id = ? AND org_id = ?",
+                (clean_gid, norm_org),
+            ).fetchone()
+            if existing is None:
+                raise NotFoundError("Team group not found in organization")
+            if bool(existing["live_app_data"]) and actor["base_role"] != "owner":
+                raise AuthorizationError("Only an organization owner can delete a live app data group")
+
+            ts = self.now()
+            self._conn.execute(
+                """
+                UPDATE project_permissions
+                SET group_id = NULL,
+                    dev_ledger_and_test_data = 0,
+                    live_app_data = 0,
+                    publisher = 0,
+                    working_key_lease = 0,
+                    updated_at = ?
+                WHERE org_id = ? AND group_id = ?
+                """,
+                (ts, norm_org, clean_gid),
+            )
+            self._conn.execute(
+                "UPDATE invites SET group_id = NULL WHERE org_id = ? AND group_id = ?",
+                (norm_org, clean_gid),
+            )
+            self._conn.execute("DELETE FROM scope_groups WHERE group_id = ? AND org_id = ?", (clean_gid, norm_org))
+            self._audit(norm_org, norm_actor, "scope_group.deleted", clean_gid, {"name": existing["name"]})
+            self._conn.commit()
+        return {"deleted": True, "group_id": clean_gid}
 
     def set_project_permissions(
         self,
@@ -692,8 +1105,12 @@ class WorkspaceStore:
         publisher: bool | None = None,
         working_key_lease: bool | None = None,
         role: str | None = None,
+        group_id: str | None = None,
+        lease_actions: Any = None,
+        lease_collections: Any = None,
+        lease_ttl_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Update per-project permission switches or project role for a teammate."""
+        """Update per-project permission switches, group assignment, or lease scopes for a teammate."""
         norm_actor = normalize_handle(actor_handle)
         norm_org = normalize_org_id(org_id)
         norm_repo = normalize_repo(repo)
@@ -715,6 +1132,8 @@ class WorkspaceStore:
 
             if target_base_role == "owner" and actor_role != "owner":
                 raise AuthorizationError("Admins cannot modify an owner's permissions")
+            if target_base_role == "owner" and group_id:
+                raise ValidationError("Organization owners keep full owner access and cannot be assigned to a group")
             if role == "owner" and actor_role != "owner":
                 raise AuthorizationError("Only an owner can grant the owner role")
             if role == "owner" and target_base_role != "owner":
@@ -726,37 +1145,139 @@ class WorkspaceStore:
             ).fetchone()
 
             cur_role = existing["role"] if existing is not None else None
+            cur_group = existing["group_id"] if existing is not None else None
             cur_dev = bool(existing["dev_ledger_and_test_data"]) if existing is not None else False
             cur_live = bool(existing["live_app_data"]) if existing is not None else False
             cur_pub = bool(existing["publisher"]) if existing is not None else False
             cur_lease = bool(existing["working_key_lease"]) if existing is not None else False
+            cur_actions = json.loads(existing["lease_actions_json"]) if existing is not None else list(VALID_LEASE_ACTIONS)
+            cur_cols = json.loads(existing["lease_collections_json"]) if existing is not None else ["*"]
+            cur_ttl = existing["lease_ttl_seconds"] if existing is not None else 3600
 
-            new_role = role if role is not None else cur_role
-            new_dev = bool(dev_ledger_and_test_data) if dev_ledger_and_test_data is not None else cur_dev
-            new_live = bool(live_app_data) if live_app_data is not None else cur_live
-            new_pub = bool(publisher) if publisher is not None else cur_pub
-            new_lease = bool(working_key_lease) if working_key_lease is not None else cur_lease
+            explicit_custom_edit = any(
+                v is not None
+                for v in (
+                    dev_ledger_and_test_data,
+                    live_app_data,
+                    publisher,
+                    working_key_lease,
+                    role,
+                    lease_actions,
+                    lease_collections,
+                    lease_ttl_seconds,
+                )
+            )
+
+            # Seed defaults from current group before detaching if transitioning from grouped -> custom
+            if (group_id == "" or (group_id is None and explicit_custom_edit)) and cur_group:
+                grp = self._conn.execute(
+                    "SELECT * FROM scope_groups WHERE group_id = ? AND org_id = ?",
+                    (cur_group, norm_org),
+                ).fetchone()
+                if grp is not None:
+                    cur_role = grp["base_role"]
+                    cur_dev = bool(grp["dev_ledger_and_test_data"])
+                    cur_live = bool(grp["live_app_data"])
+                    cur_pub = bool(grp["publisher"])
+                    cur_lease = bool(grp["working_key_lease"])
+                    cur_actions = json.loads(grp["lease_actions_json"])
+                    cur_cols = json.loads(grp["lease_collections_json"])
+                    cur_ttl = grp["lease_ttl_seconds"]
+
+            new_group_id: str | None
+            if group_id is not None:
+                clean_gid = group_id.strip()
+                if clean_gid:
+                    grp = self._conn.execute(
+                        "SELECT * FROM scope_groups WHERE group_id = ? AND org_id = ?",
+                        (clean_gid, norm_org),
+                    ).fetchone()
+                    if grp is None:
+                        raise NotFoundError("Team group not found in organization")
+                    if bool(grp["live_app_data"]) and actor_role != "owner":
+                        raise AuthorizationError("Only an organization owner can assign teammates to a live app data group")
+                    new_group_id = grp["group_id"]
+                    new_role = grp["base_role"]
+                    new_dev = bool(grp["dev_ledger_and_test_data"])
+                    new_live = bool(grp["live_app_data"])
+                    new_pub = bool(grp["publisher"])
+                    new_lease = bool(grp["working_key_lease"])
+                    new_actions = _normalize_lease_actions(
+                        json.loads(grp["lease_actions_json"]),
+                        is_reviewer=(new_role == "reviewer"),
+                    )
+                    new_cols = _normalize_lease_collections(json.loads(grp["lease_collections_json"]))
+                    new_ttl = _normalize_lease_ttl(grp["lease_ttl_seconds"])
+                else:
+                    new_group_id = None
+                    new_role = role if role is not None else cur_role
+                    new_dev = bool(dev_ledger_and_test_data) if dev_ledger_and_test_data is not None else cur_dev
+                    new_live = bool(live_app_data) if live_app_data is not None else cur_live
+                    new_pub = bool(publisher) if publisher is not None else cur_pub
+                    new_lease = bool(working_key_lease) if working_key_lease is not None else cur_lease
+                    eff = "owner" if target_base_role == "owner" else (new_role or target_base_role)
+                    new_actions = _normalize_lease_actions(
+                        cur_actions if lease_actions is None else lease_actions,
+                        is_reviewer=(eff == "reviewer"),
+                    )
+                    new_cols = _normalize_lease_collections(cur_cols if lease_collections is None else lease_collections)
+                    new_ttl = _normalize_lease_ttl(cur_ttl if lease_ttl_seconds is None else lease_ttl_seconds)
+            else:
+                new_group_id = None if explicit_custom_edit else cur_group
+                new_role = role if role is not None else cur_role
+                new_dev = bool(dev_ledger_and_test_data) if dev_ledger_and_test_data is not None else cur_dev
+                new_live = bool(live_app_data) if live_app_data is not None else cur_live
+                new_pub = bool(publisher) if publisher is not None else cur_pub
+                new_lease = bool(working_key_lease) if working_key_lease is not None else cur_lease
+                eff = "owner" if target_base_role == "owner" else (new_role or target_base_role)
+                new_actions = _normalize_lease_actions(
+                    cur_actions if lease_actions is None else lease_actions,
+                    is_reviewer=(eff == "reviewer"),
+                )
+                new_cols = _normalize_lease_collections(cur_cols if lease_collections is None else lease_collections)
+                new_ttl = _normalize_lease_ttl(cur_ttl if lease_ttl_seconds is None else lease_ttl_seconds)
 
             effective_role = "owner" if target_base_role == "owner" else (new_role or target_base_role)
             if effective_role == "reviewer":
                 new_pub = False
                 new_live = False
+                new_actions = ["read"]
 
             ts = self.now()
             self._conn.execute(
                 """
                 INSERT INTO project_permissions (
-                    org_id, repo, handle, role, dev_ledger_and_test_data, live_app_data, publisher, working_key_lease, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    org_id, repo, handle, role, group_id,
+                    dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
+                    lease_actions_json, lease_collections_json, lease_ttl_seconds, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(org_id, repo, handle) DO UPDATE SET
                     role = excluded.role,
+                    group_id = excluded.group_id,
                     dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
                     live_app_data = excluded.live_app_data,
                     publisher = excluded.publisher,
                     working_key_lease = excluded.working_key_lease,
+                    lease_actions_json = excluded.lease_actions_json,
+                    lease_collections_json = excluded.lease_collections_json,
+                    lease_ttl_seconds = excluded.lease_ttl_seconds,
                     updated_at = excluded.updated_at
                 """,
-                (norm_org, norm_repo, norm_target, new_role, int(new_dev), int(new_live), int(new_pub), int(new_lease), ts),
+                (
+                    norm_org,
+                    norm_repo,
+                    norm_target,
+                    new_role,
+                    new_group_id,
+                    int(new_dev),
+                    int(new_live),
+                    int(new_pub),
+                    int(new_lease),
+                    json.dumps(new_actions),
+                    json.dumps(new_cols),
+                    new_ttl,
+                    ts,
+                ),
             )
             self._audit(
                 norm_org,
@@ -765,10 +1286,14 @@ class WorkspaceStore:
                 f"{norm_repo}:{norm_target}",
                 {
                     "role": effective_role,
+                    "group_id": new_group_id,
                     "dev_ledger_and_test_data": new_dev,
                     "live_app_data": new_live,
                     "publisher": new_pub,
                     "working_key_lease": new_lease,
+                    "lease_actions": new_actions,
+                    "lease_collections": new_cols,
+                    "lease_ttl_seconds": new_ttl,
                 },
             )
             self._conn.commit()
@@ -781,7 +1306,7 @@ class WorkspaceStore:
         *,
         repo: str | None = None,
     ) -> dict[str, Any]:
-        """Return organization members, per-project toggles, and pending invites."""
+        """Return organization members, saved scope groups, per-project policies, and pending invites."""
         norm_actor = normalize_handle(actor_handle)
         norm_org = normalize_org_id(org_id)
         norm_repo = normalize_repo(repo) if repo else None
@@ -799,6 +1324,9 @@ class WorkspaceStore:
                     ).fetchall()
                 ]
 
+            groups = self.list_scope_groups(norm_actor, norm_org)
+            groups_by_id = {g["group_id"]: g for g in groups}
+
             members = self._conn.execute(
                 "SELECT handle, email, base_role, joined_at FROM org_members WHERE org_id = ? ORDER BY joined_at ASC, handle ASC",
                 (norm_org,),
@@ -810,6 +1338,9 @@ class WorkspaceStore:
                     acc = self.resolve_effective_access(m["handle"], proj_repo, org_id=norm_org)
                     per_project[proj_repo] = {
                         "role": acc["role"],
+                        "group_id": acc["group_id"],
+                        "group_name": acc["group_name"],
+                        "lease_policy": acc["lease_policy"],
                         "permissions": acc["permissions"],
                     }
                 member_rows.append(
@@ -830,17 +1361,43 @@ class WorkspaceStore:
                 repos = json.loads(inv["repos_json"])
                 if norm_repo is not None and norm_repo not in repos:
                     continue
+                gid = inv["group_id"]
+                grp = groups_by_id.get(gid) if gid else None
+                if grp is not None:
+                    inv_role = grp["base_role"]
+                    inv_dev = grp["dev_ledger_and_test_data"]
+                    inv_live = grp["live_app_data"]
+                    inv_pub = grp["publisher"]
+                    inv_lease = grp["working_key_lease"]
+                    inv_policy = grp["lease_policy"]
+                else:
+                    inv_role = inv["base_role"]
+                    inv_dev = bool(inv["dev_ledger_and_test_data"])
+                    inv_live = bool(inv["live_app_data"])
+                    inv_pub = bool(inv["publisher"])
+                    inv_lease = bool(inv["working_key_lease"])
+                    inv_policy = {
+                        "actions": _normalize_lease_actions(
+                            json.loads(inv["lease_actions_json"]),
+                            is_reviewer=(inv_role == "reviewer"),
+                        ),
+                        "collections": _normalize_lease_collections(json.loads(inv["lease_collections_json"])),
+                        "ttl_seconds": _normalize_lease_ttl(inv["lease_ttl_seconds"]),
+                    }
                 pending_invites.append(
                     {
                         "invite_id": inv["invite_id"],
                         "target_kind": inv["target_kind"],
                         "target_value": inv["target_value"],
                         "repos": repos,
-                        "base_role": inv["base_role"],
-                        "dev_ledger_and_test_data": bool(inv["dev_ledger_and_test_data"]),
-                        "live_app_data": bool(inv["live_app_data"]),
-                        "publisher": bool(inv["publisher"]),
-                        "working_key_lease": bool(inv["working_key_lease"]),
+                        "base_role": inv_role,
+                        "group_id": grp["group_id"] if grp else None,
+                        "group_name": grp["name"] if grp else None,
+                        "lease_policy": inv_policy,
+                        "dev_ledger_and_test_data": inv_dev,
+                        "live_app_data": inv_live,
+                        "publisher": inv_pub,
+                        "working_key_lease": inv_lease,
                         "github_dispatched": bool(inv["github_dispatched"]),
                         "created_by": inv["created_by"],
                         "created_at": inv["created_at"],
@@ -849,6 +1406,7 @@ class WorkspaceStore:
         return {
             "org_id": norm_org,
             "filter_repo": norm_repo,
+            "groups": groups,
             "members": member_rows,
             "pending_invites": pending_invites,
             "owner_only_boundaries": ["server_management", "prod_delete", "prod_bindings", "root_keys"],
@@ -866,13 +1424,17 @@ class WorkspaceStore:
         repos: list[str],
         *,
         base_role: str = "collaborator",
+        group_id: str | None = None,
         dev_ledger_and_test_data: bool = False,
         live_app_data: bool = False,
         publisher: bool = False,
         working_key_lease: bool = False,
+        lease_actions: Any = None,
+        lease_collections: Any = None,
+        lease_ttl_seconds: int = 3600,
         github_inviter: Callable[[str, str], bool] | None = None,
     ) -> dict[str, Any]:
-        """Invite a teammate directly inside the dashboard and pre-arm project switches."""
+        """Invite a teammate directly inside the dashboard with a saved group or custom scope."""
         norm_actor = normalize_handle(actor_handle)
         norm_org = normalize_org_id(org_id)
         target_kind, target_value = normalize_invite_target(github_handle_or_email)
@@ -881,18 +1443,49 @@ class WorkspaceStore:
         if not isinstance(repos, list) or not repos:
             raise ValidationError("At least one project repository must be selected")
         norm_repos = sorted({normalize_repo(r) for r in repos})
-        if base_role == "reviewer":
-            publisher = False
-            live_app_data = False
+        clean_gid = group_id.strip() if isinstance(group_id, str) and group_id.strip() else None
 
         with self._lock:
             actor = self._require_member(norm_org, norm_actor)
             if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can invite teammates")
-            if live_app_data and actor["base_role"] != "owner":
-                raise AuthorizationError("Only an organization owner can grant live app data access")
             for repo in norm_repos:
                 self._require_project(norm_org, repo)
+
+            group_name = None
+            if clean_gid is not None:
+                grp = self._conn.execute(
+                    "SELECT * FROM scope_groups WHERE group_id = ? AND org_id = ?",
+                    (clean_gid, norm_org),
+                ).fetchone()
+                if grp is None:
+                    raise NotFoundError("Team group not found in organization")
+                if bool(grp["live_app_data"]) and actor["base_role"] != "owner":
+                    raise AuthorizationError("Only an organization owner can invite teammates into a live app data group")
+                group_name = grp["name"]
+                base_role = grp["base_role"]
+                dev_ledger_and_test_data = bool(grp["dev_ledger_and_test_data"])
+                live_app_data = bool(grp["live_app_data"])
+                publisher = bool(grp["publisher"])
+                working_key_lease = bool(grp["working_key_lease"])
+                norm_actions = _normalize_lease_actions(
+                    json.loads(grp["lease_actions_json"]),
+                    is_reviewer=(base_role == "reviewer"),
+                )
+                norm_cols = _normalize_lease_collections(json.loads(grp["lease_collections_json"]))
+                norm_ttl = _normalize_lease_ttl(grp["lease_ttl_seconds"])
+            else:
+                if base_role == "reviewer":
+                    publisher = False
+                    live_app_data = False
+                if live_app_data and actor["base_role"] != "owner":
+                    raise AuthorizationError("Only an organization owner can grant live app data access")
+                norm_actions = _normalize_lease_actions(
+                    lease_actions,
+                    is_reviewer=(base_role == "reviewer"),
+                )
+                norm_cols = _normalize_lease_collections(lease_collections)
+                norm_ttl = _normalize_lease_ttl(lease_ttl_seconds)
 
             dispatched = False
             if github_inviter is not None:
@@ -901,8 +1494,6 @@ class WorkspaceStore:
             ts = self.now()
             invite_id = f"inv_{secrets.token_hex(8)}"
 
-            # Check if user is already an org member or holds an active signed-in session;
-            # if so, apply immediately and mark claimed.
             existing_member = None
             active_session = None
             if target_kind == "handle":
@@ -937,10 +1528,11 @@ class WorkspaceStore:
                 self._conn.execute(
                     """
                     INSERT INTO invites (
-                        invite_id, org_id, target_kind, target_value, repos_json, base_role,
+                        invite_id, org_id, target_kind, target_value, repos_json, base_role, group_id,
                         dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
+                        lease_actions_json, lease_collections_json, lease_ttl_seconds,
                         status, github_dispatched, created_by, created_at, claimed_by, claimed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?, ?)
                     """,
                     (
                         invite_id,
@@ -949,10 +1541,14 @@ class WorkspaceStore:
                         target_value,
                         json.dumps(norm_repos),
                         base_role,
+                        clean_gid,
                         int(bool(dev_ledger_and_test_data)),
                         int(bool(live_app_data)),
                         int(bool(publisher)),
                         int(bool(working_key_lease)),
+                        json.dumps(norm_actions),
+                        json.dumps(norm_cols),
+                        norm_ttl,
                         int(dispatched),
                         norm_actor,
                         ts,
@@ -965,14 +1561,20 @@ class WorkspaceStore:
                         self._conn.execute(
                             """
                             INSERT INTO project_permissions (
-                                org_id, repo, handle, role, dev_ledger_and_test_data, live_app_data, publisher, working_key_lease, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                org_id, repo, handle, role, group_id,
+                                dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
+                                lease_actions_json, lease_collections_json, lease_ttl_seconds, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(org_id, repo, handle) DO UPDATE SET
                                 role = excluded.role,
+                                group_id = excluded.group_id,
                                 dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
                                 live_app_data = excluded.live_app_data,
                                 publisher = excluded.publisher,
                                 working_key_lease = excluded.working_key_lease,
+                                lease_actions_json = excluded.lease_actions_json,
+                                lease_collections_json = excluded.lease_collections_json,
+                                lease_ttl_seconds = excluded.lease_ttl_seconds,
                                 updated_at = excluded.updated_at
                             """,
                             (
@@ -980,10 +1582,14 @@ class WorkspaceStore:
                                 repo,
                                 member_handle,
                                 base_role,
+                                clean_gid,
                                 int(bool(dev_ledger_and_test_data)),
                                 int(bool(live_app_data)),
                                 int(bool(publisher)),
                                 int(bool(working_key_lease)),
+                                json.dumps(norm_actions),
+                                json.dumps(norm_cols),
+                                norm_ttl,
                                 ts,
                             ),
                         )
@@ -992,10 +1598,11 @@ class WorkspaceStore:
                 self._conn.execute(
                     """
                     INSERT INTO invites (
-                        invite_id, org_id, target_kind, target_value, repos_json, base_role,
+                        invite_id, org_id, target_kind, target_value, repos_json, base_role, group_id,
                         dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
+                        lease_actions_json, lease_collections_json, lease_ttl_seconds,
                         status, github_dispatched, created_by, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                     """,
                     (
                         invite_id,
@@ -1004,10 +1611,14 @@ class WorkspaceStore:
                         target_value,
                         json.dumps(norm_repos),
                         base_role,
+                        clean_gid,
                         int(bool(dev_ledger_and_test_data)),
                         int(bool(live_app_data)),
                         int(bool(publisher)),
                         int(bool(working_key_lease)),
+                        json.dumps(norm_actions),
+                        json.dumps(norm_cols),
+                        norm_ttl,
                         int(dispatched),
                         norm_actor,
                         ts,
@@ -1024,7 +1635,10 @@ class WorkspaceStore:
                     "invite_id": invite_id,
                     "repos": norm_repos,
                     "base_role": base_role,
+                    "group_id": clean_gid,
                     "live_app_data": bool(live_app_data),
+                    "lease_actions": norm_actions,
+                    "lease_collections": norm_cols,
                     "status": status,
                     "github_dispatched": dispatched,
                 },
@@ -1037,6 +1651,13 @@ class WorkspaceStore:
             "target_value": target_value,
             "repos": norm_repos,
             "base_role": base_role,
+            "group_id": clean_gid,
+            "group_name": group_name,
+            "lease_policy": {
+                "actions": norm_actions,
+                "collections": norm_cols,
+                "ttl_seconds": norm_ttl,
+            },
             "dev_ledger_and_test_data": bool(dev_ledger_and_test_data),
             "live_app_data": bool(live_app_data),
             "publisher": bool(publisher),
@@ -1130,14 +1751,20 @@ class WorkspaceStore:
                     self._conn.execute(
                         """
                         INSERT INTO project_permissions (
-                            org_id, repo, handle, role, dev_ledger_and_test_data, live_app_data, publisher, working_key_lease, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            org_id, repo, handle, role, group_id,
+                            dev_ledger_and_test_data, live_app_data, publisher, working_key_lease,
+                            lease_actions_json, lease_collections_json, lease_ttl_seconds, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(org_id, repo, handle) DO UPDATE SET
                             role = excluded.role,
+                            group_id = excluded.group_id,
                             dev_ledger_and_test_data = excluded.dev_ledger_and_test_data,
                             live_app_data = excluded.live_app_data,
                             publisher = excluded.publisher,
                             working_key_lease = excluded.working_key_lease,
+                            lease_actions_json = excluded.lease_actions_json,
+                            lease_collections_json = excluded.lease_collections_json,
+                            lease_ttl_seconds = excluded.lease_ttl_seconds,
                             updated_at = excluded.updated_at
                         """,
                         (
@@ -1145,10 +1772,14 @@ class WorkspaceStore:
                             repo,
                             norm_handle,
                             inv["base_role"],
+                            inv["group_id"],
                             inv["dev_ledger_and_test_data"],
                             inv["live_app_data"],
                             inv["publisher"],
                             inv["working_key_lease"],
+                            inv["lease_actions_json"],
+                            inv["lease_collections_json"],
+                            inv["lease_ttl_seconds"],
                             ts,
                         ),
                     )

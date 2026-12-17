@@ -695,6 +695,56 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
                     payload={"path": "/capabilities"},
                 )
                 self.assertEqual(seen_urls, ["https://octo.example.com/api"])
+
+                # Saved scope groups + /leases/auto + live propagation + fail-closed deletion
+                url_broker.register_binding(
+                    "owner1",
+                    "mig-org",
+                    "owner1/app",
+                    lane="dev_test",
+                    target_ref="self-hosted",
+                    upstream_secret="octo_live_ws_mig_12345",
+                    allowed_actions=("read", "write", "edit"),
+                    allowed_collections=["dev_memory", "staging_*"],
+                )
+                grp = mstore.create_scope_group(
+                    "owner1",
+                    "mig-org",
+                    "QA Engineers",
+                    base_role="collaborator",
+                    dev_ledger_and_test_data=True,
+                    working_key_lease=True,
+                    lease_actions=("read", "write"),
+                    lease_collections=["dev_memory", "test_*"],
+                    lease_ttl_seconds=900,
+                )
+                mstore.create_invite("owner1", "mig-org", "qa_user", ["owner1/app"], group_id=grp["group_id"])
+                qa_sess = mstore.create_session("qa_user")
+                st_auto, auto_lease = handle_workspace_http(
+                    "POST",
+                    "/api/workspace/orgs/mig-org/projects/owner1/app/leases/auto",
+                    {"Authorization": f"Bearer {qa_sess['session_token']}"},
+                    json.dumps({"lane": "dev_test"}),
+                    store=mstore,
+                    broker=url_broker,
+                )
+                self.assertEqual(st_auto, 201)
+                self.assertEqual(auto_lease["scopes"], ["read", "write"])
+                self.assertEqual(auto_lease["collections"], ["dev_memory"])
+                self.assertEqual(auto_lease["group_name"], "QA Engineers")
+
+                # Reassign via PATCH permissions with group_id="" detaches cleanly
+                detached = mstore.set_project_permissions(
+                    "owner1",
+                    "mig-org",
+                    "owner1/app",
+                    "qa_user",
+                    group_id="",
+                    lease_actions=("read",),
+                    lease_collections=["dev_memory"],
+                )
+                self.assertIsNone(detached["group_id"])
+                self.assertEqual(detached["lease_policy"]["actions"], ["read"])
             finally:
                 mstore.close()
 

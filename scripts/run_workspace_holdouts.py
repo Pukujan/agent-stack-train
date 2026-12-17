@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 
 from stack_service.key_broker import KeyBroker  # noqa: E402
 from stack_service.mcp_server import create_http_server  # noqa: E402
-from stack_service.workspace_store import WorkspaceStore  # noqa: E402
+from stack_service.workspace_store import NotFoundError, WorkspaceStore  # noqa: E402
 
 
 def _req(
@@ -517,6 +517,118 @@ def run_holdouts() -> dict[str, str]:
             )
             assert st == 401
             results["HLD-W7"] = "PASS"
+
+            # ------------------------------------------------------------------
+            # HLD-W8: Saved Team Groups -> Group Invite -> Auto Lease -> Live Edit -> Delete
+            # ------------------------------------------------------------------
+            st, qa_grp = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/groups",
+                method="POST",
+                token=tok_a,
+                body={
+                    "name": "QA Group",
+                    "base_role": "collaborator",
+                    "dev_ledger_and_test_data": True,
+                    "working_key_lease": True,
+                    "lease_actions": ["read", "write"],
+                    "lease_collections": ["dev_memory"],
+                    "lease_ttl_seconds": 900,
+                },
+            )
+            assert st == 201 and qa_grp["name"] == "QA Group", (st, qa_grp)
+            st, _ = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/invites",
+                method="POST",
+                token=tok_a,
+                body={
+                    "github_handle_or_email": "group-dev",
+                    "repos": ["pukujan/nyc-map-agent"],
+                    "group_id": qa_grp["group_id"],
+                },
+            )
+            assert st == 201
+            st, gd_sess = _req(
+                base,
+                "/api/workspace/auth/session",
+                method="POST",
+                body={"github_handle": "group-dev"},
+            )
+            assert st == 200
+            tok_gd = gd_sess["session_token"]
+            st, auto_lease = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/leases/auto",
+                method="POST",
+                token=tok_gd,
+                body={"lane": "dev_test"},
+            )
+            assert st == 201, auto_lease
+            assert auto_lease["scopes"] == ["read", "write"], auto_lease
+            assert auto_lease["collections"] == ["dev_memory"], auto_lease
+
+            # Live edit removes write -> active auto_lease is blocked on write immediately
+            st, _ = _req(
+                base,
+                f"/api/workspace/orgs/design-bakery/groups/{qa_grp['group_id']}",
+                method="PATCH",
+                token=tok_a,
+                body={"lease_actions": ["read"]},
+            )
+            assert st == 200
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=tok_gd,
+                body={
+                    "org_id": "design-bakery",
+                    "repo": "pukujan/nyc-map-agent",
+                    "lane": "dev_test",
+                    "action": "write",
+                    "payload": {"path": "/rag/documents", "body": {"collection": "dev_memory"}},
+                },
+            )
+            assert st == 403
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=auto_lease["lease_token"],
+                body={
+                    "org_id": "design-bakery",
+                    "repo": "pukujan/nyc-map-agent",
+                    "lane": "dev_test",
+                    "action": "read",
+                    "payload": {"path": "/rag/query", "body": {"filter": {"collection": "dev_memory"}}},
+                },
+            )
+            assert st == 200
+
+            # Deleting group fails closed on group-dev's access immediately
+            st, _ = _req(
+                base,
+                f"/api/workspace/orgs/design-bakery/groups/{qa_grp['group_id']}",
+                method="DELETE",
+                token=tok_a,
+            )
+            assert st == 200
+            st, _ = _req(
+                base,
+                "/api/workspace/broker/execute",
+                method="POST",
+                token=auto_lease["lease_token"],
+                body={
+                    "org_id": "design-bakery",
+                    "repo": "pukujan/nyc-map-agent",
+                    "lane": "dev_test",
+                    "action": "read",
+                    "payload": {"path": "/rag/query", "body": {"filter": {"collection": "dev_memory"}}},
+                },
+            )
+            assert st == 403
+            results["HLD-W8"] = "PASS"
         finally:
             server.shutdown()
             server.server_close()
@@ -527,5 +639,5 @@ def run_holdouts() -> dict[str, str]:
 
 if __name__ == "__main__":
     summary = run_holdouts()
-    print(json.dumps({"holdouts": summary, "passed": len(summary), "total": 7}, indent=2))
+    print(json.dumps({"holdouts": summary, "passed": len(summary), "total": 8}, indent=2))
     assert all(v == "PASS" for v in summary.values())

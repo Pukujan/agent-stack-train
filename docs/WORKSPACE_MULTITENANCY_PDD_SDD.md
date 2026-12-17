@@ -73,15 +73,17 @@ All endpoints return JSON (`Content-Type: application/json; charset=utf-8`, `Cac
 - **Projects (Multitenant per Org)**
   - `GET /api/workspace/orgs/{org_id}/projects` — Lists org projects with caller's active role badges, pending review count, decision count, and lane labels.
   - `POST /api/workspace/orgs/{org_id}/projects` — (`owner`/`admin`) Registers a repository in the org with optional `dev_workspace_label` and `prod_workspace_label`.
-- **Team Roster, Direct Invites & Role Switches**
-  - `GET /api/workspace/orgs/{org_id}/team?repo=owner/name` — Lists members, pending invites, per-project permission switches, and `owner_only_boundaries`.
-  - `PATCH /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/permissions/{handle}` — (`owner`/`admin`; `live_app_data` is `owner`-only) Toggles `dev_ledger_and_test_data`, `live_app_data`, `publisher`, `working_key_lease`, or `role`.
-  - `POST /api/workspace/orgs/{org_id}/invites` — (`owner`/`admin`; `live_app_data` is `owner`-only) Creates direct invite for `github_handle_or_email` across `repos`, setting `base_role` and starting switches, dispatching GitHub invite hook.
+- **Team Roster, Saved Groups, Direct Invites & Role Switches**
+  - `GET /api/workspace/orgs/{org_id}/team?repo=owner/name` — Lists members, saved `groups`, pending invites, per-project permission switches, `group_id`/`group_name`, `lease_policy`, and `owner_only_boundaries`.
+  - `GET /api/workspace/orgs/{org_id}/groups` & `POST /api/workspace/orgs/{org_id}/groups` — Lists or creates saved org scope groups (`name`, `base_role`, switches, `lease_actions`, `lease_collections`, `lease_ttl_seconds`; `live_app_data` groups stay strictly owner-only).
+  - `PATCH /api/workspace/orgs/{org_id}/groups/{group_id}` & `DELETE /api/workspace/orgs/{org_id}/groups/{group_id}` — Updates a saved group live across all assigned members, or deletes it (fail-closed revocation of group switches).
+  - `PATCH /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/permissions/{handle}` — (`owner`/`admin`; `live_app_data` is `owner`-only) Assigns/unassigns `group_id` (drag-and-drop move) or sets custom switches, `lease_actions`, `lease_collections`, `lease_ttl_seconds`, and `role`.
+  - `POST /api/workspace/orgs/{org_id}/invites` — (`owner`/`admin`; `live_app_data` is `owner`-only) Creates direct invite for `github_handle_or_email` across `repos`, attaching either a saved `group_id` or custom switches + lease scope.
   - `DELETE /api/workspace/orgs/{org_id}/invites/{invite_id}` — (`owner`/`admin`) Revokes pending invite immediately.
 - **Key Bindings, Scoped Leases & Broker Execution**
-  - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/bindings` — Registers server-side Octo workspace key binding (`lane` = `dev_test` or owner-only `prod`; `allowed_actions` subset of `["read", "write", "edit", "delete"]` defaulting to `["read", "write", "edit"]`; `allowed_collections` list/comma string defaulting to `["*"]`). Never echoes `upstream_secret`.
-  - `GET /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/bindings` — Lists binding metadata (`id`, `lane`, `target_ref`, `secret_fingerprint`, `allowed_actions`, `allowed_collections`, never raw secret).
-  - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/leases` — Mints revocable `acs_lease_...` token covered by binding's `allowed_actions` and `allowed_collections` (`scopes` subset of `["read", "write", "edit", "delete"]`; `reviewer` capped at `["read"]`; `collections` narrowed inside binding's `allowed_collections`).
+  - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/bindings` — Registers server-side Octo workspace key binding (`lane` = `dev_test` or owner-only `prod`; `allowed_actions` subset of `["read", "write", "edit", "delete"]` defaulting to `["read", "write", "edit"]`; `allowed_collections` list/comma string defaulting to `["*"]`; optional SSRF-safe HTTPS `upstream_url`). Never echoes `upstream_secret`.
+  - `GET /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/bindings` — Lists binding metadata (`id`, `lane`, `target_ref`, `secret_fingerprint`, `allowed_actions`, `allowed_collections`, `upstream_url`, never raw secret).
+  - `POST /api/workspace/orgs/{org_id}/projects/{owner}/{repo}/leases` & `POST .../leases/auto` — Automatically mints a revocable `acs_lease_...` token from the intersection of the caller's saved team group (or personal lease policy) and the project binding (`scopes`/`collections`/`ttl_seconds` default automatically from policy; explicit overrides can only narrow further).
   - `DELETE /api/workspace/orgs/{org_id}/leases/{lease_id}` — Instantly revokes lease (`owner`/`admin`, or lease creator).
   - `POST /api/workspace/broker/execute` — Accepts `Authorization: Bearer acs_lease_...` or `acs_sess_...`, body `{"org_id": "...", "repo": "owner/name", "lane": "dev_test", "action": "read|write|edit|delete", "payload": {...}}`. Enforces collection/namespace scope, 4-action scope, and live permission switches before forwarding to Octo.
 - **Visual Reviews, Decision Ledger & Audit**
@@ -92,22 +94,24 @@ All endpoints return JSON (`Content-Type: application/json; charset=utf-8`, `Cac
 
 ---
 
-### INV-11..INV-13: Single-Workspace Collection Scoping & Explicit 4-Action Policy
+### INV-11..INV-15: Single-Workspace Collection Scoping, Four-Action Policy & Saved Team Groups
 
-In addition to two-lane (`dev_test` / `prod`) separation, ACS enforces collection/namespace boundaries **inside a single Octo workspace** using one project Octo workspace key stored on the server:
+In addition to two-lane (`dev_test` / `prod`) separation, ACS enforces collection/namespace boundaries and saved team group policies **inside a single Octo workspace** using one project Octo workspace key stored on the server:
 
 | ID | Invariant | Verification Layer |
 | --- | --- | --- |
-| **INV-11** | **Collection/Namespace Isolation Inside One Octo Workspace:** Restricted bindings and leases fail closed on missing, conflicting, spoofed-prefix, or out-of-scope collection/namespace targets (across query strings, request bodies, `filter` objects, and batch document lists) and block unscoped `/rag/documents/<id>` calls. | Quint/BFS Model, Unit, Metamorphic (M6), Adversarial, Holdouts (HLD-W7), Live Octo |
-| **INV-12** | **Monotone Lease Narrowing:** A lease's `collections` and `scopes` must be covered by its binding's `allowed_collections` and `allowed_actions`; narrowing a binding immediately restricts existing leases at execution time. | Quint/BFS Model, Unit, Metamorphic (M6–M7), Adversarial |
-| **INV-13** | **Explicit Four-Action Policy:** `read`, `write`, `edit`, and `delete` are enforced independently across bindings, leases, and proxied upstream calls; `delete` is OFF by default on bindings unless explicitly enabled by an owner or admin; `reviewer` remains strictly `read`-only. | Quint/BFS Model, Unit, Metamorphic (M7), Adversarial, Holdouts (HLD-W7), Live Octo |
+| **INV-11** | **Collection/Namespace Isolation Inside One Octo Workspace:** Restricted bindings and leases fail closed on missing, conflicting, spoofed-prefix, or out-of-scope collection/namespace targets (across query strings, request bodies, `filter` objects, and batch document lists) and block unscoped `/rag/documents/<id>` calls. | Quint/BFS Model, Unit, Metamorphic (M6, M8), Adversarial, Holdouts (HLD-W7), Live Octo |
+| **INV-12** | **Monotone Lease Narrowing:** A lease's `collections` and `scopes` must be covered by **both** its binding's `allowed_collections`/`allowed_actions` and the teammate's assigned group/personal lease policy; narrowing either immediately restricts existing leases at execution time. | Quint/BFS Model, Unit, Metamorphic (M6–M7, M10), Adversarial |
+| **INV-13** | **Explicit Four-Action Policy:** `read`, `write`, `edit`, and `delete` are enforced independently across bindings, group policies, leases, and proxied upstream calls; `delete` is OFF by default on bindings unless explicitly enabled by an owner or admin; `reviewer` remains strictly `read`-only. | Quint/BFS Model, Unit, Metamorphic (M7–M8), Adversarial, Holdouts (HLD-W7), Live Octo |
+| **INV-14** | **Saved Team Groups & Automatic Group-Scoped Leases:** Owners and admins can save reusable organization scope groups (`scope_groups`) defining role, permission switches, allowed collections, 4-action scopes, and lease TTL, drag/assign teammates into those groups, and have `/leases/auto` automatically issue working leases equal to the intersection of the teammate's group/policy and the project binding (never allowing an admin to create or assign `live_app_data` groups). | Unit, Metamorphic (M8–M9), Adversarial, Holdouts (HLD-W8) |
+| **INV-15** | **Live Group Propagation & Fail-Closed Group Deletion:** Editing a saved group or reassigning a teammate immediately alters broker verdicts on already-issued active leases; deleting a saved group fails closed by revoking permission switches for teammates previously linked to it. | Unit, Metamorphic (M9–M10), Adversarial, Holdouts (HLD-W8) |
 
 ---
 
 ## 6. Five-Layer Verification Map
 
 1. **Layer 1 (PDD + SDD + Formal Spec):** This contract (`docs/WORKSPACE_MULTITENANCY_PDD_SDD.md`), plus `verification/key_proxy/key_proxy.qnt` and exhaustive BFS model checker `verification/key_proxy/check_model.py`.
-2. **Layer 2 (Deterministic Unit + Property Fuzzer):** `scripts/test_workspace_system.py` (unit contracts, `/mcp` unified auth, SQLite schema migration, + 250-step seeded state-machine fuzzer asserting invariants after every random action).
-3. **Layer 3 (Metamorphic):** `scripts/test_workspace_metamorphic.py` (M1–M7 invariance across normalization, invite/login order, toggle paths, multi-org interleaving, multi-encoding secret scrubbing, collection narrowing monotonicity, and 4-action scope monotonicity).
-4. **Layer 4 (Adversarial Security):** `scripts/test_workspace_adversarial.py` (privilege escalation, reviewer write/edit/delete/merge traps, cross-org IDOR, collection smuggling, prefix spoofing, unscoped doc ID traps, expired/revoked lease replay, secret echo traps, path traversal).
-5. **Layer 5 (Black-Box Holdouts + Live Octo Proof):** `scripts/run_workspace_holdouts.py` (`HLD-W1` through `HLD-W7` over real `ThreadingHTTPServer` sockets) and `scripts/verify_live_octo_proxy.py` (end-to-end CRUD + 403 block proof against real Octo API without leaking secrets).
+2. **Layer 2 (Deterministic Unit + Property Fuzzer):** `scripts/test_workspace_system.py` (unit contracts, `/mcp` unified auth, saved scope groups, `/leases/auto`, SQLite schema migration, + 250-step seeded state-machine fuzzer asserting invariants after every random action).
+3. **Layer 3 (Metamorphic):** `scripts/test_workspace_metamorphic.py` (M1–M10 invariance across normalization, invite/login order, toggle paths, multi-org interleaving, multi-encoding secret scrubbing, collection narrowing monotonicity, 4-action scope monotonicity, group vs. direct policy equivalence, group reassignment path invariance, and live group narrowing/deletion monotonicity).
+4. **Layer 4 (Adversarial Security):** `scripts/test_workspace_adversarial.py` (privilege escalation, reviewer write/edit/delete/merge traps, cross-org IDOR, cross-org/admin group traps, SSRF URL traps, collection smuggling, prefix spoofing, unscoped doc ID traps, expired/revoked lease replay, secret echo traps, path traversal).
+5. **Layer 5 (Black-Box Holdouts + Live Octo Proof):** `scripts/run_workspace_holdouts.py` (`HLD-W1` through `HLD-W8` over real `ThreadingHTTPServer` sockets) and `scripts/verify_live_octo_proxy.py` (end-to-end CRUD + 403 block proof against real Octo API without leaking secrets).

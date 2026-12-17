@@ -30,6 +30,7 @@ from stack_service.workspace_api import handle_workspace_http  # noqa: E402
 from stack_service.workspace_store import (  # noqa: E402
     AuthenticationError,
     AuthorizationError,
+    NotFoundError,
     ValidationError,
     WorkspaceError,
     WorkspaceStore,
@@ -477,6 +478,56 @@ class WorkspaceAdversarialTests(unittest.TestCase):
                 broker=self.broker,
             )
             self.assertEqual(st, 400, f"Should reject SSRF URL {bad_url}, got {st}: {body}")
+
+    def test_scope_group_privilege_escalation_and_cross_org_blocked(self) -> None:
+        # Admin cannot create a live_app_data group
+        admin_sess = self.store.create_session("admin_a")
+        self.store.create_invite("owner_a", "org-a", "admin_a", ["a/repo"], base_role="admin", dev_ledger_and_test_data=True)
+        with self.assertRaises(AuthorizationError):
+            self.store.create_scope_group("admin_a", "org-a", "Sneaky Prod", live_app_data=True)
+
+        # Owner-created live_app_data group cannot be edited, assigned, or deleted by admin
+        prod_grp = self.store.create_scope_group("owner_a", "org-a", "Owner Prod", live_app_data=True)
+        with self.assertRaises(AuthorizationError):
+            self.store.update_scope_group("admin_a", "org-a", prod_grp["group_id"], name="Hijacked")
+        with self.assertRaises(AuthorizationError):
+            self.store.set_project_permissions("admin_a", "org-a", "a/repo", "collab_a", group_id=prod_grp["group_id"])
+        with self.assertRaises(AuthorizationError):
+            self.store.delete_scope_group("admin_a", "org-a", prod_grp["group_id"])
+
+        # Cross-org group assignment fails closed (NotFoundError)
+        org_b_grp = self.store.create_scope_group("owner_b", "org-b", "Org B Group")
+        with self.assertRaises(NotFoundError):
+            self.store.set_project_permissions("owner_a", "org-a", "a/repo", "collab_a", group_id=org_b_grp["group_id"])
+
+        # Reviewer group always clamps lease actions to ["read"] even if write/delete requested
+        rev_grp = self.store.create_scope_group(
+            "owner_a",
+            "org-a",
+            "Design Reviewers",
+            base_role="reviewer",
+            live_app_data=True,
+            publisher=True,
+            lease_actions=("read", "write", "delete"),
+            lease_collections=["dev_memory"],
+        )
+        self.assertFalse(rev_grp["live_app_data"])
+        self.assertFalse(rev_grp["publisher"])
+        self.assertEqual(rev_grp["lease_policy"]["actions"], ["read"])
+
+        # Collaborator in restricted group cannot escalate past group collections or actions even on * binding
+        dev_grp = self.store.create_scope_group(
+            "owner_a",
+            "org-a",
+            "Sandbox Only",
+            lease_actions=("read",),
+            lease_collections=["dev_memory"],
+        )
+        self.store.set_project_permissions("owner_a", "org-a", "a/repo", "collab_a", group_id=dev_grp["group_id"])
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("collab_a", "org-a", "a/repo", scopes=("read", "write"), collections=["dev_memory"])
+        with self.assertRaises(AuthorizationError):
+            self.broker.mint_lease("collab_a", "org-a", "a/repo", scopes=("read",), collections=["test_other"])
 
 
 if __name__ == "__main__":
