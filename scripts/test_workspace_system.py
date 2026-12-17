@@ -926,6 +926,18 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
             self.assertEqual(st_gov1, 200)
             self.assertFalse(gov1["ready"])
 
+            st_gov_stale, gov_stale = handle_workspace_http(
+                "GET",
+                "/api/workspace/orgs/gov-org/projects/owner_g/risk-app/governance",
+                {"Authorization": f"Bearer {owner_sess['session_token']}"},
+                None,
+                store=store,
+                broker=broker,
+                github_api_requester=lambda _m, _p, _b, _t: (401, {"message": "Bad credentials"}),
+            )
+            self.assertEqual(st_gov_stale, 200, gov_stale)
+            self.assertTrue(gov_stale["needs_reconnect"])
+
             st_app, app_res = handle_workspace_http(
                 "POST",
                 "/api/workspace/orgs/gov-org/projects/owner_g/risk-app/governance/apply",

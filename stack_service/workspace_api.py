@@ -766,24 +766,27 @@ def handle_workspace_http_with_headers(
                     if not access["allowed"]:
                         raise AuthorizationError("Caller has no access to this project")
                     gh_token, _ = store.get_session_github_credentials(raw_token)
+                    reconnect_payload = {
+                        "repo": repo,
+                        "needs_reconnect": True,
+                        "ready": False,
+                        "checks": {
+                            "pr_template": False,
+                            "agents_governance": False,
+                            "pr_review_workflow": False,
+                            "adopter_check_workflow": False,
+                            "visuals_workflows": False,
+                            "branch_protection": False,
+                        },
+                    }
                     if github_api_requester is None and (not gh_token or not sess.get("github_repo_access")):
-                        return _finish(
-                            200,
-                            {
-                                "repo": repo,
-                                "needs_reconnect": True,
-                                "ready": False,
-                                "checks": {
-                                    "pr_template": False,
-                                    "agents_governance": False,
-                                    "pr_review_workflow": False,
-                                    "adopter_check_workflow": False,
-                                    "visuals_workflows": False,
-                                    "branch_protection": False,
-                                },
-                            },
-                        )
-                    state = inspect_repo_governance(gh_token or "", repo, gh_api=github_api_requester)
+                        return _finish(200, reconnect_payload)
+                    try:
+                        state = inspect_repo_governance(gh_token or "", repo, gh_api=github_api_requester)
+                    except AuthorizationError as exc:
+                        if exc.error_code == "github_reconnect_required":
+                            return _finish(200, reconnect_payload)
+                        raise
                     state["needs_reconnect"] = False
                     return _finish(200, state)
 
