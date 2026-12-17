@@ -149,6 +149,25 @@ def collection_matches(target: str, allowed_patterns: Sequence[str]) -> bool:
     return any(_pattern_covers(p, clean) for p in allowed_patterns)
 
 
+def _intersect_collection_patterns(binding_cols: Sequence[str], member_cols: Sequence[str]) -> list[str]:
+    """Return the narrowest collection patterns simultaneously covered by both binding and member/group."""
+    if list(binding_cols) == ["*"]:
+        return list(member_cols)
+    if list(member_cols) == ["*"]:
+        return list(binding_cols)
+    overlap: list[str] = []
+    for mc in member_cols:
+        if any(_pattern_covers(bc, mc) for bc in binding_cols):
+            overlap.append(mc)
+    for bc in binding_cols:
+        if any(_pattern_covers(mc, bc) for mc in member_cols):
+            overlap.append(bc)
+    deduped = sorted(set(overlap))
+    if not deduped:
+        raise AuthorizationError("Teammate group collections do not overlap project key scopes")
+    return deduped
+
+
 def _append_collection_values(raw: Any, out: list[str]) -> None:
     if raw is None:
         return
@@ -530,11 +549,11 @@ class KeyBroker:
         repo: str,
         *,
         lane: str = "dev_test",
-        ttl_seconds: int = 3600,
-        scopes: Sequence[str] = ("read", "write", "edit"),
+        ttl_seconds: int | None = None,
+        scopes: Sequence[str] | None = None,
         collections: Sequence[str] | str | None = None,
     ) -> dict[str, Any]:
-        """Mint a short-lived, revocable `acs_lease_` token pinned to project lane, scopes & collections."""
+        """Mint a short-lived, revocable `acs_lease_` token pinned to project lane, group/member policy & binding."""
         norm_actor = normalize_handle(actor_handle)
         norm_org = normalize_org_id(org_id)
         norm_repo = normalize_repo(repo)
@@ -542,16 +561,18 @@ class KeyBroker:
             raise AuthorizationError("Server Management is strictly owner-only and never leased")
         if lane not in VALID_LANES:
             raise ValidationError("Lane must be dev_test or prod")
-        if not isinstance(ttl_seconds, int) or ttl_seconds < 1 or ttl_seconds > 86400:
+        if ttl_seconds is not None and (not isinstance(ttl_seconds, int) or ttl_seconds < 1 or ttl_seconds > 86400):
             raise ValidationError("Lease TTL must be between 1 and 86400 seconds")
 
-        requested_scopes = sorted({str(s).strip().lower() for s in scopes if str(s).strip()})
-        if not requested_scopes:
-            raise ValidationError("At least one lease scope is required")
-        if "server_management" in requested_scopes:
-            raise AuthorizationError("Server Management scope cannot be leased")
-        if any(s not in VALID_BROKER_ACTIONS for s in requested_scopes):
-            raise ValidationError("Invalid scope requested")
+        requested_scopes: list[str] | None = None
+        if scopes is not None:
+            requested_scopes = sorted({str(s).strip().lower() for s in scopes if str(s).strip()})
+            if not requested_scopes:
+                raise ValidationError("At least one lease scope is required")
+            if "server_management" in requested_scopes:
+                raise AuthorizationError("Server Management scope cannot be leased")
+            if any(s not in VALID_BROKER_ACTIONS for s in requested_scopes):
+                raise ValidationError("Invalid scope requested")
 
         with self._store._lock:  # noqa: SLF001
             self._store._require_project(norm_org, norm_repo)  # noqa: SLF001
@@ -561,13 +582,18 @@ class KeyBroker:
 
             is_owner = access["role"] == "owner"
             perms = access["permissions"]
+            member_policy = access["lease_policy"]
+            member_actions = set(member_policy["actions"])
+            member_cols = normalize_collection_patterns(member_policy["collections"])
+            effective_ttl = ttl_seconds if ttl_seconds is not None else int(member_policy["ttl_seconds"])
+
             if not is_owner:
                 if lane == "prod":
                     if access["role"] == "reviewer" or not perms["live_app_data"]:
                         raise AuthorizationError("Live app data access is not enabled for this teammate")
                 elif not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
                     raise AuthorizationError("Working key lease is not enabled for this teammate")
-                if access["role"] == "reviewer" and any(s != "read" for s in requested_scopes):
+                if access["role"] == "reviewer" and requested_scopes is not None and any(s != "read" for s in requested_scopes):
                     raise AuthorizationError("Reviewers are read-only and cannot lease write, edit, or delete scope")
 
             binding = self._store._conn.execute(  # noqa: SLF001
@@ -578,22 +604,33 @@ class KeyBroker:
                 raise NotFoundError("No key binding configured for this project lane")
 
             allowed_on_binding = set(json.loads(binding["allowed_actions_json"]))
-            if not set(requested_scopes).issubset(allowed_on_binding):
-                raise AuthorizationError("Requested scopes exceed configured lane binding")
+            if requested_scopes is None:
+                allowed_set = allowed_on_binding if is_owner else (allowed_on_binding & member_actions)
+                if access["role"] == "reviewer":
+                    allowed_set = allowed_set & {"read"}
+                requested_scopes = sorted(allowed_set)
+                if not requested_scopes:
+                    raise AuthorizationError("Teammate group or policy has no overlapping actions on this binding")
+            else:
+                if not set(requested_scopes).issubset(allowed_on_binding):
+                    raise AuthorizationError("Requested scopes exceed configured lane binding")
+                if not is_owner and not set(requested_scopes).issubset(member_actions):
+                    raise AuthorizationError("Requested scopes exceed teammate group or lease policy")
 
             binding_cols = normalize_collection_patterns(json.loads(binding["allowed_collections_json"]))
-            lease_cols = (
-                normalize_collection_patterns(collections, default_all=True)
-                if collections is not None
-                else list(binding_cols)
-            )
-            if not collection_pattern_covers(binding_cols, lease_cols):
-                raise AuthorizationError("Requested collections exceed configured binding scope")
+            if collections is not None:
+                lease_cols = normalize_collection_patterns(collections, default_all=True)
+                if not collection_pattern_covers(binding_cols, lease_cols):
+                    raise AuthorizationError("Requested collections exceed configured binding scope")
+                if not is_owner and not collection_pattern_covers(member_cols, lease_cols):
+                    raise AuthorizationError("Requested collections exceed teammate group or lease policy")
+            else:
+                lease_cols = list(binding_cols) if is_owner else _intersect_collection_patterns(binding_cols, member_cols)
 
             raw_lease = f"acs_lease_{secrets.token_urlsafe(24)}"
             lease_id = f"lease_{secrets.token_hex(8)}"
             ts = self._store.now()
-            expires_at = ts + ttl_seconds
+            expires_at = ts + effective_ttl
             self._store._conn.execute(  # noqa: SLF001
                 """
                 INSERT INTO key_leases (
@@ -622,6 +659,8 @@ class KeyBroker:
                     "lease_id": lease_id,
                     "scopes": requested_scopes,
                     "collections": lease_cols,
+                    "ttl_seconds": effective_ttl,
+                    "group_id": access.get("group_id"),
                     "expires_at": expires_at,
                 },
             )
@@ -635,8 +674,29 @@ class KeyBroker:
             "lane": lane,
             "scopes": requested_scopes,
             "collections": lease_cols,
+            "group_id": access.get("group_id"),
+            "group_name": access.get("group_name"),
             "expires_at": expires_at,
         }
+
+    def mint_auto_lease(
+        self,
+        actor_handle: str,
+        org_id: str,
+        repo: str,
+        *,
+        lane: str = "dev_test",
+    ) -> dict[str, Any]:
+        """Automatically mint a scoped working lease from the caller's saved group or personal policy."""
+        return self.mint_lease(
+            actor_handle,
+            org_id,
+            repo,
+            lane=lane,
+            ttl_seconds=None,
+            scopes=None,
+            collections=None,
+        )
 
     def revoke_lease(self, actor_handle: str, org_id: str, lease_id: str) -> dict[str, Any]:
         """Revoke a scoped lease immediately."""
@@ -728,6 +788,9 @@ class KeyBroker:
 
             is_owner = access["role"] == "owner"
             perms = access["permissions"]
+            member_policy = access["lease_policy"]
+            member_actions = set(member_policy["actions"])
+            member_cols = normalize_collection_patterns(member_policy["collections"])
             if not is_owner:
                 if lane == "prod":
                     if access["role"] == "reviewer" or not perms["live_app_data"]:
@@ -736,6 +799,8 @@ class KeyBroker:
                     raise AuthorizationError("Project data and key access has been switched off")
                 if access["role"] == "reviewer" and action != "read":
                     raise AuthorizationError("Reviewers are read-only")
+                if action not in member_actions:
+                    raise AuthorizationError("Action is not permitted by teammate group or lease scope")
 
             binding = self._store._conn.execute(  # noqa: SLF001
                 "SELECT * FROM key_bindings WHERE org_id = ? AND repo = ? AND lane = ?",
@@ -751,7 +816,7 @@ class KeyBroker:
             effective_cols = lease_cols if lease_cols is not None else binding_cols
             targets, is_unscoped_id_path, has_unscoped_batch_item = _extract_request_collections(payload_dict)
 
-            if binding_cols != ["*"] or effective_cols != ["*"]:
+            if binding_cols != ["*"] or effective_cols != ["*"] or (not is_owner and member_cols != ["*"]):
                 raw_path = str(payload_dict.get("path") or "/capabilities").strip()
                 clean_path = urllib.parse.urlsplit(raw_path).path.rstrip("/") or "/"
                 if not (action == "read" and clean_path in _METADATA_SAFE_PATHS):
@@ -760,7 +825,11 @@ class KeyBroker:
                     if has_unscoped_batch_item or not targets:
                         raise AuthorizationError("Explicit collection or namespace is required for scoped leases")
                     for col in targets:
-                        if not (collection_matches(col, binding_cols) and collection_matches(col, effective_cols)):
+                        if not (
+                            collection_matches(col, binding_cols)
+                            and collection_matches(col, effective_cols)
+                            and (is_owner or collection_matches(col, member_cols))
+                        ):
                             raise AuthorizationError(f"Collection '{col}' is outside allowed workspace scopes")
 
             binding_ctx = {

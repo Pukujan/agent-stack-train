@@ -301,6 +301,200 @@ class WorkspaceMetamorphicTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_m8_group_assignment_vs_direct_scope_equivalence(self) -> None:
+        """M8: Teammate in a saved group vs. equivalent direct scope gets identical auto-leases & verdicts."""
+        store = WorkspaceStore(":memory:")
+        broker = KeyBroker(store, upstream_executor=lambda b, a, p: {"ok": True, "action": a})
+        try:
+            store.create_organization("org-m8", "Org M8", "owner_m8")
+            store.add_project("owner_m8", "org-m8", "owner_m8/app")
+            broker.register_binding(
+                "owner_m8",
+                "org-m8",
+                "owner_m8/app",
+                lane="dev_test",
+                target_ref="single-octo",
+                upstream_secret="octo_live_ws_m8_secret",
+                allowed_actions=("read", "write", "edit", "delete"),
+                allowed_collections=["dev_memory", "test_*", "prod_other"],
+            )
+            grp = store.create_scope_group(
+                "owner_m8",
+                "org-m8",
+                "QA Team",
+                base_role="collaborator",
+                dev_ledger_and_test_data=True,
+                working_key_lease=True,
+                lease_actions=("read", "edit"),
+                lease_collections=["dev_memory", "test_qa"],
+                lease_ttl_seconds=1200,
+            )
+            store.create_invite("owner_m8", "org-m8", "grouped_user", ["owner_m8/app"], group_id=grp["group_id"])
+            store.create_invite(
+                "owner_m8",
+                "org-m8",
+                "direct_user",
+                ["owner_m8/app"],
+                base_role="collaborator",
+                dev_ledger_and_test_data=True,
+                working_key_lease=True,
+                lease_actions=("read", "edit"),
+                lease_collections=["dev_memory", "test_qa"],
+                lease_ttl_seconds=1200,
+            )
+            store.create_session("grouped_user")
+            store.create_session("direct_user")
+
+            l_grp = broker.mint_auto_lease("grouped_user", "org-m8", "owner_m8/app")
+            l_dir = broker.mint_auto_lease("direct_user", "org-m8", "owner_m8/app")
+            self.assertEqual(l_grp["scopes"], l_dir["scopes"])
+            self.assertEqual(l_grp["collections"], l_dir["collections"])
+            self.assertEqual(l_grp["scopes"], ["edit", "read"])
+            self.assertEqual(l_grp["collections"], ["dev_memory", "test_qa"])
+
+            probes = [
+                (act, col)
+                for act in ("read", "write", "edit", "delete")
+                for col in ("dev_memory", "test_qa", "test_other", "prod_other")
+            ]
+
+            def verdict(tok: str, act: str, col: str) -> bool:
+                try:
+                    broker.execute_brokered(
+                        tok,
+                        "org-m8",
+                        "owner_m8/app",
+                        action=act,
+                        payload={"path": "/rag/documents", "body": {"collection": col}},
+                    )
+                    return True
+                except AuthorizationError:
+                    return False
+
+            for act, col in probes:
+                self.assertEqual(
+                    verdict(l_grp["lease_token"], act, col),
+                    verdict(l_dir["lease_token"], act, col),
+                    (act, col),
+                )
+        finally:
+            store.close()
+
+    def test_m9_group_reassignment_path_invariance(self) -> None:
+        """M9: Reassigning Ungrouped->A->B->A vs. B->Ungrouped->A converges to identical effective access."""
+        store = WorkspaceStore(":memory:")
+        try:
+            store.create_organization("org-m9", "Org M9", "owner_m9")
+            store.add_project("owner_m9", "org-m9", "owner_m9/app")
+            grp_a = store.create_scope_group(
+                "owner_m9",
+                "org-m9",
+                "Group A",
+                lease_actions=("read", "write"),
+                lease_collections=["dev_memory"],
+                lease_ttl_seconds=900,
+            )
+            grp_b = store.create_scope_group(
+                "owner_m9",
+                "org-m9",
+                "Group B",
+                base_role="reviewer",
+                lease_actions=("read",),
+                lease_collections=["test_qa"],
+                lease_ttl_seconds=600,
+            )
+            for user in ("user1", "user2"):
+                store.create_invite("owner_m9", "org-m9", user, ["owner_m9/app"], dev_ledger_and_test_data=True)
+                store.create_session(user)
+
+            # Path 1: Ungrouped -> A -> B -> A
+            store.set_project_permissions("owner_m9", "org-m9", "owner_m9/app", "user1", group_id=grp_a["group_id"])
+            store.set_project_permissions("owner_m9", "org-m9", "owner_m9/app", "user1", group_id=grp_b["group_id"])
+            store.set_project_permissions("owner_m9", "org-m9", "owner_m9/app", "user1", group_id=grp_a["group_id"])
+
+            # Path 2: B -> Ungrouped ("") -> A
+            store.set_project_permissions("owner_m9", "org-m9", "owner_m9/app", "user2", group_id=grp_b["group_id"])
+            store.set_project_permissions("owner_m9", "org-m9", "owner_m9/app", "user2", group_id="")
+            store.set_project_permissions("owner_m9", "org-m9", "owner_m9/app", "user2", group_id=grp_a["group_id"])
+
+            a1 = store.resolve_effective_access("user1", "owner_m9/app", org_id="org-m9")
+            a2 = store.resolve_effective_access("user2", "owner_m9/app", org_id="org-m9")
+            self.assertEqual(a1["role"], a2["role"])
+            self.assertEqual(a1["group_id"], a2["group_id"])
+            self.assertEqual(a1["lease_policy"], a2["lease_policy"])
+            self.assertEqual(a1["permissions"], a2["permissions"])
+        finally:
+            store.close()
+
+    def test_m10_group_narrowing_and_delete_monotonicity(self) -> None:
+        """M10: Narrowing or deleting a saved group strictly shrinks already-minted active lease power."""
+        store = WorkspaceStore(":memory:")
+        broker = KeyBroker(store, upstream_executor=lambda b, a, p: {"ok": True, "action": a})
+        try:
+            store.create_organization("org-m10", "Org M10", "owner_m10")
+            store.add_project("owner_m10", "org-m10", "owner_m10/app")
+            broker.register_binding(
+                "owner_m10",
+                "org-m10",
+                "owner_m10/app",
+                lane="dev_test",
+                target_ref="single-octo",
+                upstream_secret="octo_live_ws_m10_secret",
+                allowed_actions=("read", "write", "edit", "delete"),
+                allowed_collections=["dev_memory", "test_*"],
+            )
+            grp = store.create_scope_group(
+                "owner_m10",
+                "org-m10",
+                "Builders",
+                lease_actions=("read", "write", "edit"),
+                lease_collections=["dev_memory", "test_*"],
+            )
+            store.create_invite("owner_m10", "org-m10", "dev_m10", ["owner_m10/app"], group_id=grp["group_id"])
+            store.create_session("dev_m10")
+            active_lease = broker.mint_auto_lease("dev_m10", "org-m10", "owner_m10/app")
+
+            def matrix(tok: str) -> dict[tuple[str, str], bool]:
+                out = {}
+                for act in ("read", "write", "edit", "delete"):
+                    for col in ("dev_memory", "test_one"):
+                        try:
+                            broker.execute_brokered(
+                                tok,
+                                "org-m10",
+                                "owner_m10/app",
+                                action=act,
+                                payload={"path": "/rag/documents", "body": {"collection": col}},
+                            )
+                            out[(act, col)] = True
+                        except AuthorizationError:
+                            out[(act, col)] = False
+                return out
+
+            before = matrix(active_lease["lease_token"])
+            # Narrow group live to read-only on dev_memory
+            store.update_scope_group(
+                "owner_m10",
+                "org-m10",
+                grp["group_id"],
+                lease_actions=("read",),
+                lease_collections=["dev_memory"],
+            )
+            after_narrow = matrix(active_lease["lease_token"])
+            for k, allowed in after_narrow.items():
+                if allowed:
+                    self.assertTrue(before[k])
+            self.assertTrue(after_narrow[("read", "dev_memory")])
+            self.assertFalse(after_narrow[("write", "dev_memory")])
+            self.assertFalse(after_narrow[("read", "test_one")])
+
+            # Delete group -> fail-closed revokes switches immediately
+            store.delete_scope_group("owner_m10", "org-m10", grp["group_id"])
+            after_delete = matrix(active_lease["lease_token"])
+            self.assertFalse(any(after_delete.values()))
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

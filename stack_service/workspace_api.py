@@ -577,6 +577,52 @@ def handle_workspace_http_with_headers(
                 repo_filter = query.get("repo", [None])[0]
                 return _finish(200, store.get_team_roster(sess["handle"], org_id, repo=repo_filter))
 
+            if upper_method == "GET" and sub == ["groups"]:
+                _, sess = _require_session(headers, store)
+                return _finish(200, {"org_id": org_id, "groups": store.list_scope_groups(sess["handle"], org_id)})
+
+            if upper_method == "POST" and sub == ["groups"]:
+                _, sess = _require_session(headers, store)
+                body = _parse_json_body(raw_body)
+                grp = store.create_scope_group(
+                    sess["handle"],
+                    org_id,
+                    str(body.get("name") or ""),
+                    description=str(body.get("description") or ""),
+                    base_role=str(body.get("base_role") or "collaborator"),
+                    dev_ledger_and_test_data=bool(body.get("dev_ledger_and_test_data", True)),
+                    live_app_data=bool(body.get("live_app_data", False)),
+                    publisher=bool(body.get("publisher", False)),
+                    working_key_lease=bool(body.get("working_key_lease", True)),
+                    lease_actions=body.get("lease_actions"),
+                    lease_collections=body.get("lease_collections"),
+                    lease_ttl_seconds=body.get("lease_ttl_seconds") if "lease_ttl_seconds" in body else 3600,
+                )
+                return _finish(201, grp)
+
+            if len(sub) == 2 and sub[0] == "groups":
+                _, sess = _require_session(headers, store)
+                if upper_method == "PATCH":
+                    body = _parse_json_body(raw_body)
+                    grp = store.update_scope_group(
+                        sess["handle"],
+                        org_id,
+                        sub[1],
+                        name=body.get("name"),
+                        description=body.get("description"),
+                        base_role=body.get("base_role"),
+                        dev_ledger_and_test_data=body.get("dev_ledger_and_test_data"),
+                        live_app_data=body.get("live_app_data"),
+                        publisher=body.get("publisher"),
+                        working_key_lease=body.get("working_key_lease"),
+                        lease_actions=body.get("lease_actions") if "lease_actions" in body else None,
+                        lease_collections=body.get("lease_collections") if "lease_collections" in body else None,
+                        lease_ttl_seconds=body.get("lease_ttl_seconds") if "lease_ttl_seconds" in body else None,
+                    )
+                    return _finish(200, grp)
+                if upper_method == "DELETE":
+                    return _finish(200, store.delete_scope_group(sess["handle"], org_id, sub[1]))
+
             if upper_method == "POST" and sub == ["invites"]:
                 _, sess = _require_session(headers, store)
                 body = _parse_json_body(raw_body)
@@ -586,10 +632,14 @@ def handle_workspace_http_with_headers(
                     str(body.get("github_handle_or_email") or ""),
                     body.get("repos") if isinstance(body.get("repos"), list) else [],
                     base_role=str(body.get("base_role") or "collaborator"),
+                    group_id=body.get("group_id") if "group_id" in body else None,
                     dev_ledger_and_test_data=bool(body.get("dev_ledger_and_test_data", False)),
                     live_app_data=bool(body.get("live_app_data", False)),
                     publisher=bool(body.get("publisher", False)),
                     working_key_lease=bool(body.get("working_key_lease", False)),
+                    lease_actions=body.get("lease_actions") if "lease_actions" in body else None,
+                    lease_collections=body.get("lease_collections") if "lease_collections" in body else None,
+                    lease_ttl_seconds=body.get("lease_ttl_seconds") if "lease_ttl_seconds" in body else 3600,
                     github_inviter=github_inviter,
                 )
                 return _finish(201, inv)
@@ -625,6 +675,10 @@ def handle_workspace_http_with_headers(
                         publisher=body.get("publisher"),
                         working_key_lease=body.get("working_key_lease"),
                         role=body.get("role"),
+                        group_id=body.get("group_id") if "group_id" in body else None,
+                        lease_actions=body.get("lease_actions") if "lease_actions" in body else None,
+                        lease_collections=body.get("lease_collections") if "lease_collections" in body else None,
+                        lease_ttl_seconds=body.get("lease_ttl_seconds") if "lease_ttl_seconds" in body else None,
                     )
                     return _finish(200, updated)
 
@@ -657,12 +711,8 @@ def handle_workspace_http_with_headers(
                 if upper_method == "POST" and tail == ["leases"]:
                     _, sess = _require_session(headers, store)
                     body = _parse_json_body(raw_body)
-                    ttl = int(body.get("ttl_seconds") or 3600)
-                    scopes = (
-                        body["scopes"]
-                        if isinstance(body.get("scopes"), list)
-                        else ["read", "write", "edit"]
-                    )
+                    ttl = int(body["ttl_seconds"]) if body.get("ttl_seconds") is not None else None
+                    scopes = body.get("scopes") if isinstance(body.get("scopes"), list) else None
                     collections = body.get("collections") if "collections" in body else None
                     lease = broker.mint_lease(
                         sess["handle"],
@@ -672,6 +722,17 @@ def handle_workspace_http_with_headers(
                         ttl_seconds=ttl,
                         scopes=scopes,
                         collections=collections,
+                    )
+                    return _finish(201, lease, mask_acs_tokens=False)
+
+                if upper_method == "POST" and tail == ["leases", "auto"]:
+                    _, sess = _require_session(headers, store)
+                    body = _parse_json_body(raw_body) if raw_body else {}
+                    lease = broker.mint_auto_lease(
+                        sess["handle"],
+                        org_id,
+                        repo,
+                        lane=str(body.get("lane") or "dev_test"),
                     )
                     return _finish(201, lease, mask_acs_tokens=False)
 
