@@ -12,12 +12,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -369,7 +371,7 @@ def _default_upstream_executor(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(f"{octo_base}{path}", data=body_bytes, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _HTTPS_OPENER.open(req, timeout=10) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(raw)
@@ -383,6 +385,52 @@ def _default_upstream_executor(
         except ValueError:
             err_parsed = err_raw or None
         return {"status": exc.code, "lane": binding["lane"], "target_ref": binding["target_ref"], "error": err_parsed or exc.reason}
+
+
+class _IPv4FirstHTTPSConnection(http.client.HTTPSConnection):
+    """Prefer IPv4 addresses before IPv6 so dual-stack hosts work reliably in IPv4-only containers."""
+
+    def connect(self) -> None:
+        err: OSError | None = None
+        sock: socket.socket | None = None
+        for family in (socket.AF_INET, socket.AF_INET6):
+            try:
+                infos = socket.getaddrinfo(self.host, self.port, family, socket.SOCK_STREAM)
+            except OSError as exc:
+                err = exc
+                continue
+            for af, socktype, proto, _, sa in infos:
+                candidate: socket.socket | None = None
+                try:
+                    candidate = socket.socket(af, socktype, proto)
+                    if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:  # type: ignore[attr-defined]
+                        candidate.settimeout(self.timeout)
+                    if self.source_address:
+                        candidate.bind(self.source_address)
+                    candidate.connect(sa)
+                    sock = candidate
+                    break
+                except OSError as exc:
+                    err = exc
+                    if candidate is not None:
+                        candidate.close()
+            if sock is not None:
+                break
+        if sock is None:
+            raise err or OSError(f"Could not connect to {self.host}:{self.port}")
+        self.sock = sock
+        if self._tunnel_host:
+            self._tunnel()
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class _IPv4FirstHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_IPv4FirstHTTPSConnection, req, context=self._context)
+
+
+_HTTPS_OPENER = urllib.request.build_opener(_IPv4FirstHTTPSHandler(context=ssl.create_default_context()))
 
 
 class KeyBroker:
