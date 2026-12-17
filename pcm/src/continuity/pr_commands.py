@@ -58,7 +58,7 @@ def add_parsers(sub: Any) -> None:
     p_review.add_argument(
         "--strict",
         action="store_true",
-        help="fail closed (exit 1) when the plain card, issue link, visuals, receipt, or required PR sections fail checks",
+        help="fail closed when the card, issue link, visuals, receipt, or PR sections fail checks",
     )
 
     p_receipt = sub.add_parser("verify-receipt", help="record the checks you ran, for CI to compare")

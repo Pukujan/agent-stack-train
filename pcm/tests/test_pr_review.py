@@ -253,9 +253,10 @@ class ReviewCommandTests(unittest.TestCase):
             good_path = Path(tmp) / "good.json"
             good_path.write_text(json.dumps(load_case("good-small-fix")["data"]), encoding="utf-8")
             out = io.StringIO()
+            missing_path = Path(tmp) / "missing.json"
             with redirect_stdout(out):
                 weak_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(weak_path), "--strict"])
-                missing_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(Path(tmp) / "missing.json"), "--strict"])
+                missing_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(missing_path), "--strict"])
                 good_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(good_path), "--strict"])
         self.assertEqual((weak_code, missing_code, good_code), (1, 1, 0))
 
