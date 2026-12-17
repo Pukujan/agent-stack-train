@@ -25,6 +25,7 @@ from typing import Any, Callable, TextIO
 from . import __version__
 from .key_broker import KeyBroker
 from .mcp_tools import TOOL_DEFINITIONS, TOOL_HANDLERS, redact_secrets
+from .repo_governance import GhApiFn
 from .studio_kit import list_studio_kit_resources, read_studio_kit_resource, resolve_studio_kit_dir
 from .workspace_api import handle_workspace_http_with_headers
 from .workspace_store import WorkspaceError, WorkspaceStore, normalize_repo
@@ -32,7 +33,15 @@ from .workspace_store import WorkspaceError, WorkspaceStore, normalize_repo
 PROTOCOL_VERSION = "2024-11-05"
 MAX_HTTP_BODY_BYTES = 1_048_576
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_ACCESS_AWARE_TOOLS = frozenset({"stack_start_task", "stack_file_goal", "stack_record_decision"})
+_ACCESS_AWARE_TOOLS = frozenset(
+    {
+        "stack_start_task",
+        "stack_file_goal",
+        "stack_record_decision",
+        "stack_get_governance_and_scope",
+        "stack_octo_request",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,8 @@ class RequestAccess:
     allow_server_octo: bool = True
     publish_unlocked: bool = False
     studio_kit_dir: Path | str | None = None
+    workspace_store: WorkspaceStore | None = None
+    key_broker: KeyBroker | None = None
 
     def as_tool_context(self) -> dict[str, Any]:
         return {
@@ -58,10 +69,15 @@ class RequestAccess:
             "allow_server_octo": self.allow_server_octo,
             "publish_unlocked": self.publish_unlocked,
             "studio_kit_dir": self.studio_kit_dir,
+            "_workspace_store": self.workspace_store,
+            "_key_broker": self.key_broker,
         }
 
     def secrets(self) -> tuple[str, ...]:
-        return tuple(s for s in (self.octo_key or "", self.github_token or "") if s)
+        base = [s for s in (self.octo_key or "", self.github_token or "") if s]
+        if self.key_broker is not None:
+            base.extend(self.key_broker.all_upstream_secrets())
+        return tuple(dict.fromkeys(base))
 
 
 class _TTLAuthCache:
@@ -341,6 +357,7 @@ def _authorize_request(
     publish_tokens: str | dict[str, str] | None,
     studio_kit_dir: Path | str | None,
     workspace_store: WorkspaceStore | None = None,
+    key_broker: KeyBroker | None = None,
 ) -> RequestAccess | None:
     bearer = _bearer_token(headers.get("Authorization"))
     hdr_gh_token = (headers.get("X-GitHub-Token") or "").strip() or None
@@ -358,6 +375,8 @@ def _authorize_request(
             allow_server_octo=True,
             publish_unlocked=True,
             studio_kit_dir=studio_kit_dir,
+            workspace_store=workspace_store,
+            key_broker=key_broker,
         )
 
     # 1b. Unified workspace session bearer (`acs_sess_...`) -> live role & toggle sync.
@@ -384,6 +403,8 @@ def _authorize_request(
                 allow_server_octo=bool(perms["dev_ledger_and_test_data"] or access["role"] == "owner"),
                 publish_unlocked=bool(perms["publisher"] or access["role"] == "owner"),
                 studio_kit_dir=studio_kit_dir,
+                workspace_store=workspace_store,
+                key_broker=key_broker,
             )
         is_any_owner = any(org.get("base_role") == "owner" for org in sess.get("orgs", []))
         return RequestAccess(
@@ -394,6 +415,8 @@ def _authorize_request(
             allow_server_octo=is_any_owner,
             publish_unlocked=is_any_owner,
             studio_kit_dir=studio_kit_dir,
+            workspace_store=workspace_store,
+            key_broker=key_broker,
         )
 
     # 2. Invited GitHub collaborator auto-connect -> ACS + Studio Kit unlocked; Octo isolated.
@@ -449,6 +472,8 @@ def _authorize_request(
             allow_server_octo=True,
             publish_unlocked=True,
             studio_kit_dir=studio_kit_dir,
+            workspace_store=workspace_store,
+            key_broker=key_broker,
         )
     return None
 
@@ -471,6 +496,7 @@ def create_http_server(
     github_oauth_exchanger: Callable[[str], tuple[Any, ...] | None] | None = None,
     github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
     github_repo_creator: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
+    github_api_requester: GhApiFn | None = None,
 ) -> ThreadingHTTPServer:
     """Create the HTTP MCP + workspace + healthcheck server without blocking."""
     if auth_token == "":
@@ -551,6 +577,7 @@ def create_http_server(
                 github_oauth_exchanger=github_oauth_exchanger,
                 github_repo_lister=github_repo_lister,
                 github_repo_creator=github_repo_creator,
+                github_api_requester=github_api_requester,
             )
             self._send_json(status, payload, extra_headers=extra_headers)
             return True
@@ -612,6 +639,7 @@ def create_http_server(
                 publish_tokens=publish_tokens,
                 studio_kit_dir=studio_kit_dir,
                 workspace_store=workspace_store,
+                key_broker=active_broker,
             )
             if access is None:
                 self._send_json(401, {"error": "unauthorized"})
@@ -656,7 +684,7 @@ def serve_http(host: str = "127.0.0.1", port: int = 8765, *, auth_token: str | N
         key_broker=broker,
     )
     bound_host, bound_port = server.server_address[:2]
-    print(f"[agent-stack-mcp] listening on http://{bound_host}:{bound_port} (6 tools)", file=sys.stderr)
+    print(f"[agent-stack-mcp] listening on http://{bound_host}:{bound_port} ({len(TOOL_DEFINITIONS)} tools)", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

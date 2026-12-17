@@ -1,12 +1,13 @@
-"""The 6 high-level workflow tools for the Hosted Agent Stack MCP service.
+"""The 8 high-level workflow tools for the Hosted Agent Stack MCP service.
 
-Enforces the strict 6-tool surface cap from ``docs/HOSTED_MCP_ARCHITECTURE.md``:
 1. ``stack_start_task``
 2. ``stack_file_goal``
 3. ``stack_prepare_pr``
 4. ``stack_explain_failure``
 5. ``stack_record_decision``
 6. ``stack_audit_health``
+7. ``stack_get_governance_and_scope``
+8. ``stack_octo_request``
 
 Stdlib-only, Python >= 3.11. Every output and error passes through
 ``redact_secrets`` so workspace keys or bearer tokens are never exposed.
@@ -19,6 +20,7 @@ import os
 import re
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict
 from pathlib import Path
@@ -33,6 +35,7 @@ from ._paths import (
     validate_octo_script,
 )
 from .studio_kit import match_studio_kit_rules
+from .workspace_store import WorkspaceError, normalize_repo
 
 # Transient runner/network patterns for ``stack_explain_failure``.
 _TRANSIENT_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -1017,6 +1020,158 @@ def stack_audit_health(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+_LIVE_GOVERNANCE_RULES: tuple[str, ...] = (
+    "Link every change to an owning GitHub OIO issue (`Closes #N` when done, `Refs #N` for partial progress) and connect child issues natively as sub-issues.",
+    "Never push directly to the default branch; open a pull request using `.github/pull_request_template.md`.",
+    "Open the PR description with one plain-English problem sentence above the table, then fill all seven Plain PR Card rows (`Opened by`, `Written by` naming your exact model and coding tool, `Proven`, `Assumed`, `Not done`, `Feedback wanted`, `Answers`).",
+    "Include a `## Before and after` comparison (side-by-side screenshots from the running app whenever UI or screen files change) and a `verification-receipt` block matching CI checks.",
+    "Use `stack_octo_request` whenever an Octo project binding is active in ACS rather than reading raw workspace keys from local `.env` files.",
+)
+
+
+def _resolve_access_for_repo(
+    args: dict[str, Any],
+    access: dict[str, Any] | None,
+) -> tuple[str, Any, Any, str, dict[str, Any]]:
+    raw_repo = str(args.get("repo") or (access or {}).get("github_repo") or "").strip()
+    if not raw_repo:
+        raise ValueError("`repo` is required in owner/name format")
+    try:
+        norm_repo = normalize_repo(raw_repo)
+    except WorkspaceError as exc:
+        raise ValueError(str(exc)) from None
+
+    handle = str((access or {}).get("github_user") or "").strip()
+    store = (access or {}).get("_workspace_store")
+    broker = (access or {}).get("_key_broker")
+    if not handle or store is None:
+        raise PermissionError("Authenticated ACS workspace session is required")
+
+    live = store.resolve_effective_access(handle, norm_repo)
+    if not live.get("allowed") or not live.get("org_id"):
+        raise PermissionError(f"Caller @{handle} has no ACS access to '{norm_repo}'")
+    return handle, store, broker, norm_repo, live
+
+
+def stack_get_governance_and_scope(
+    args: dict[str, Any],
+    *,
+    access: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the caller's live team group, lease policy, non-secret Octo bindings, and governance rules."""
+    handle, _, broker, norm_repo, live = _resolve_access_for_repo(args, access)
+    org_id = str(live["org_id"])
+    safe_bindings: list[dict[str, Any]] = []
+    secret_hints: list[str] = []
+    if broker is not None:
+        secret_hints.extend(broker.all_upstream_secrets())
+        for binding in broker.list_bindings(handle, org_id, norm_repo):
+            parsed = urllib.parse.urlsplit(str(binding.get("upstream_url") or ""))
+            safe_bindings.append(
+                {
+                    "lane": binding["lane"],
+                    "target_ref": binding["target_ref"],
+                    "allowed_actions": binding["allowed_actions"],
+                    "allowed_collections": binding["allowed_collections"],
+                    "upstream_host": parsed.netloc or "octodb.design-bakery.com",
+                }
+            )
+    return redact_secrets(
+        {
+            "handle": handle,
+            "org_id": org_id,
+            "repo": norm_repo,
+            "allowed": True,
+            "role": live["role"],
+            "group_id": live.get("group_id"),
+            "group_name": live.get("group_name"),
+            "permissions": live["permissions"],
+            "lease_policy": live["lease_policy"],
+            "octo_bindings": safe_bindings,
+            "live_governance_rules": list(_LIVE_GOVERNANCE_RULES),
+        },
+        tuple(secret_hints),
+    )
+
+
+def _infer_broker_action(method: str, explicit_action: Any) -> str:
+    if isinstance(explicit_action, str) and explicit_action.strip():
+        cand = explicit_action.strip().lower()
+        if cand in {"read", "write", "edit", "delete"}:
+            return cand
+        raise ValueError("`action` must be one of: read, write, edit, delete")
+    upper = method.upper()
+    if upper in {"GET", "HEAD"}:
+        return "read"
+    if upper in {"PUT", "PATCH"}:
+        return "edit"
+    if upper == "DELETE":
+        return "delete"
+    return "write"
+
+
+def stack_octo_request(
+    args: dict[str, Any],
+    *,
+    access: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute one Octo API request through an ephemeral lease matching the caller's live team group."""
+    handle, _, broker, norm_repo, live = _resolve_access_for_repo(args, access)
+    if broker is None:
+        raise PermissionError("ACS key broker is unavailable")
+    org_id = str(live["org_id"])
+
+    method = str(args.get("method") or "GET").strip().upper()
+    if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}:
+        raise ValueError("`method` must be GET, HEAD, POST, PUT, PATCH, or DELETE")
+    path = str(args.get("path") or "").strip()
+    if not path:
+        raise ValueError("`path` is required (for example '/workspaces')")
+    collection = str(args.get("collection") or "").strip()
+    lane = str(args.get("lane") or "dev_test").strip() or "dev_test"
+    action = _infer_broker_action(method, args.get("action"))
+
+    lease = broker.mint_auto_lease(handle, org_id, norm_repo, lane=lane)
+    lease_token = str(lease["lease_token"])
+    lease_id = str(lease["lease_id"])
+    secret_hints: tuple[str, ...] = broker.all_upstream_secrets() + (lease_token,)
+
+    payload: dict[str, Any] = {"method": method, "path": path}
+    if args.get("body") is not None:
+        payload["body"] = args["body"]
+    if collection:
+        payload["collection"] = collection
+
+    try:
+        res = broker.execute_brokered(
+            lease_token,
+            org_id,
+            norm_repo,
+            lane=lane,
+            action=action,
+            payload=payload,
+        )
+    except Exception as exc:
+        raise RuntimeError(redact_secrets(str(exc), secret_hints)) from None
+    finally:
+        try:
+            broker.revoke_lease(handle, org_id, lease_id)
+        except WorkspaceError:
+            pass
+
+    return redact_secrets(
+        {
+            "status": res.get("status", 200),
+            "lane": lease["lane"],
+            "group_name": lease.get("group_name"),
+            "scopes": lease["scopes"],
+            "collections": lease.get("collections"),
+            "data": res["data"] if "data" in res else res.get("error", res),
+        },
+        secret_hints,
+    )
+
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "stack_start_task",
@@ -1139,6 +1294,34 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "stack_get_governance_and_scope",
+        "description": "Fetch live ACS repository governance rules, active saved team group, allowed collections/actions, and non-secret Octo bindings for the caller.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["repo"],
+            "properties": {
+                "repo": {"type": "string", "description": "GitHub repository in owner/name format"},
+            },
+        },
+    },
+    {
+        "name": "stack_octo_request",
+        "description": "Execute a scoped Octo API request automatically using the caller's live team group or custom policy in ACS (never exposes raw keys or lease tokens).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["repo", "method", "path"],
+            "properties": {
+                "repo": {"type": "string", "description": "GitHub repository in owner/name format"},
+                "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]},
+                "path": {"type": "string", "description": "Octo API path such as /workspaces or /rag/search"},
+                "collection": {"type": "string", "description": "Target Octo collection or namespace"},
+                "action": {"type": "string", "enum": ["read", "write", "edit", "delete"]},
+                "lane": {"type": "string", "enum": ["dev_test", "prod"], "default": "dev_test"},
+                "body": {"type": "object", "description": "Optional JSON request body"},
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -1148,4 +1331,6 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "stack_explain_failure": stack_explain_failure,
     "stack_record_decision": stack_record_decision,
     "stack_audit_health": stack_audit_health,
+    "stack_get_governance_and_scope": stack_get_governance_and_scope,
+    "stack_octo_request": stack_octo_request,
 }

@@ -495,6 +495,89 @@ class WorkspaceMetamorphicTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_m11_mcp_octo_group_vs_direct_equivalence_and_tightening(self) -> None:
+        """M11: MCP stack_octo_request behaves identically for group-assigned vs equivalent direct-scope user."""
+        from stack_service.mcp_tools import stack_octo_request
+
+        store = WorkspaceStore(":memory:")
+        broker = KeyBroker(
+            store,
+            upstream_executor=lambda b, a, p: {"status": 200, "data": {"action": a, "path": p.get("path")}},
+        )
+        try:
+            store.create_organization("org-m11", "M11", "owner_m11")
+            store.add_project("owner_m11", "org-m11", "m11/repo")
+            broker.register_binding(
+                "owner_m11",
+                "org-m11",
+                "m11/repo",
+                lane="dev_test",
+                target_ref="M11 WS",
+                upstream_secret="octo_test_m11_secret",
+                allowed_actions=("read", "write", "edit", "delete"),
+                allowed_collections=("*",),
+            )
+            grp = store.create_scope_group(
+                "owner_m11",
+                "org-m11",
+                "GroupM11",
+                base_role="collaborator",
+                dev_ledger_and_test_data=True,
+                working_key_lease=True,
+                lease_actions=("read", "write"),
+                lease_collections=("dev_memory",),
+                lease_ttl_seconds=900,
+            )
+            store.create_invite("owner_m11", "org-m11", "grp_dev", ["m11/repo"], group_id=grp["group_id"])
+            store.create_invite(
+                "owner_m11",
+                "org-m11",
+                "dir_dev",
+                ["m11/repo"],
+                dev_ledger_and_test_data=True,
+                working_key_lease=True,
+                lease_actions=("read", "write"),
+                lease_collections=("dev_memory",),
+                lease_ttl_seconds=900,
+            )
+            store.create_session("grp_dev")
+            store.create_session("dir_dev")
+
+            def probe(user: str) -> dict[tuple[str, str], bool]:
+                ctx = {"github_user": user, "_workspace_store": store, "_key_broker": broker}
+                out: dict[tuple[str, str], bool] = {}
+                for method, col in (
+                    ("GET", "dev_memory"),
+                    ("POST", "dev_memory"),
+                    ("DELETE", "dev_memory"),
+                    ("GET", "test_other"),
+                ):
+                    try:
+                        stack_octo_request(
+                            {"repo": "m11/repo", "method": method, "path": "/rag/query", "collection": col},
+                            access=ctx,
+                        )
+                        out[(method, col)] = True
+                    except Exception:
+                        out[(method, col)] = False
+                return out
+
+            grp_res = probe("grp_dev")
+            dir_res = probe("dir_dev")
+            self.assertEqual(grp_res, dir_res)
+            self.assertTrue(grp_res[("GET", "dev_memory")])
+            self.assertTrue(grp_res[("POST", "dev_memory")])
+            self.assertFalse(grp_res[("DELETE", "dev_memory")])
+            self.assertFalse(grp_res[("GET", "test_other")])
+
+            # Tightening saved group removes POST immediately for grp_dev
+            store.update_scope_group("owner_m11", "org-m11", grp["group_id"], lease_actions=("read",))
+            tightened = probe("grp_dev")
+            self.assertTrue(tightened[("GET", "dev_memory")])
+            self.assertFalse(tightened[("POST", "dev_memory")])
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

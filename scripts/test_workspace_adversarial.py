@@ -529,6 +529,46 @@ class WorkspaceAdversarialTests(unittest.TestCase):
         with self.assertRaises(AuthorizationError):
             self.broker.mint_lease("collab_a", "org-a", "a/repo", scopes=("read",), collections=["test_other"])
 
+    def test_mcp_octo_and_governance_isolation_and_secret_scrubbing(self) -> None:
+        """Adversarial traps: cross-org MCP Octo access, collaborator governance apply, and secret leakage."""
+        from stack_service.mcp_tools import stack_get_governance_and_scope, stack_octo_request
+
+        # Collaborator cannot call POST .../governance/apply
+        st, _ = handle_workspace_http(
+            "POST",
+            "/api/workspace/orgs/org-a/projects/a/repo/governance/apply",
+            {"Authorization": f"Bearer {self.collab_a_tok}"},
+            "{}",
+            store=self.store,
+            broker=self.broker,
+        )
+        self.assertEqual(st, 403)
+
+        # Outsider/Org-B user cannot call stack_get_governance_and_scope or stack_octo_request on a/repo
+        outsider_ctx = {"github_user": "outsider_x", "_workspace_store": self.store, "_key_broker": self.broker}
+        with self.assertRaises(PermissionError):
+            stack_get_governance_and_scope({"repo": "a/repo"}, access=outsider_ctx)
+        with self.assertRaises(PermissionError):
+            stack_octo_request({"repo": "a/repo", "method": "GET", "path": "/workspaces"}, access=outsider_ctx)
+
+        # Even when hostile upstream echoes raw/base64 secrets, MCP output scrubs all variants cleanly
+        owner_ctx = {"github_user": "owner_a", "_workspace_store": self.store, "_key_broker": self.broker}
+        echo_res = stack_octo_request(
+            {
+                "repo": "a/repo",
+                "method": "POST",
+                "path": "/rag/query",
+                "collection": "dev_memory",
+                "body": {"query": "ping"},
+            },
+            access=owner_ctx,
+        )
+        dumped = json.dumps(echo_res)
+        self.assertNotIn(self.dev_secret, dumped)
+        self.assertNotIn(self.prod_secret, dumped)
+        self.assertNotIn(base64.b64encode(f":{self.dev_secret}".encode()).decode(), dumped)
+        self.assertNotIn("acs_lease_", dumped)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

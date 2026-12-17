@@ -246,6 +246,19 @@ class ReviewCommandTests(unittest.TestCase):
         self.assertIn("Please look at (9)", out.getvalue())
         self.assertIn("WARNING: the pull-request review could not run", out.getvalue())
 
+    def test_strict_review_fails_missing_gates_and_passes_complete_card(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            weak_path = Path(tmp) / "weak.json"
+            weak_path.write_text(json.dumps(load_case("weak-agent-mislabeled-overclaim")["data"]), encoding="utf-8")
+            good_path = Path(tmp) / "good.json"
+            good_path.write_text(json.dumps(load_case("good-small-fix")["data"]), encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                weak_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(weak_path), "--strict"])
+                missing_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(Path(tmp) / "missing.json"), "--strict"])
+                good_code = main(["pr-review", "--repo", "acme/map", "--from-json", str(good_path), "--strict"])
+        self.assertEqual((weak_code, missing_code, good_code), (1, 1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

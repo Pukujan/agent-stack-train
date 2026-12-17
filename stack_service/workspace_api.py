@@ -20,6 +20,7 @@ import urllib.request
 from typing import Any, Callable
 
 from .key_broker import KeyBroker, scrub_secret_variants
+from .repo_governance import GhApiFn, apply_repo_governance, inspect_repo_governance
 from .workspace_store import (
     AuthenticationError,
     AuthorizationError,
@@ -265,6 +266,7 @@ def handle_workspace_http_with_headers(
     github_oauth_exchanger: Callable[[str], tuple[Any, ...] | None] | None = None,
     github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
     github_repo_creator: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
+    github_api_requester: GhApiFn | None = None,
 ) -> tuple[int, Any, list[tuple[str, str]]]:
     """Dispatch `/api/workspace/*` and return `(status_code, body, extra_headers)`."""
     split = urllib.parse.urlsplit(raw_path)
@@ -513,6 +515,28 @@ def handle_workspace_http_with_headers(
             )
             return _finish(200, app_info)
 
+        if upper_method == "POST" and parts == ["me", "mcp-token"]:
+            _, sess = _require_session(headers, store)
+            body = _parse_json_body(raw_body) if raw_body else {}
+            ttl = int(body.get("ttl_seconds") or 30 * 86400)
+            issued = store.create_session(
+                sess["handle"],
+                email=sess.get("email"),
+                default_org_id=sess.get("default_org_id"),
+                ttl_seconds=ttl,
+            )
+            public_origin = (os.environ.get("ACS_PUBLIC_ORIGIN") or "").strip().rstrip("/") or "https://acs.design-bakery.com"
+            return _finish(
+                201,
+                {
+                    "token": issued["session_token"],
+                    "handle": sess["handle"],
+                    "mcp_url": f"{public_origin}/mcp",
+                    "expires_at": issued["expires_at"],
+                },
+                mask_acs_tokens=False,
+            )
+
         # 3. Broker execute (accepts either acs_lease_ or acs_sess_)
         if upper_method == "POST" and parts == ["broker", "execute"]:
             cred = _session_credential(headers)
@@ -736,6 +760,68 @@ def handle_workspace_http_with_headers(
                     )
                     return _finish(201, lease, mask_acs_tokens=False)
 
+                if upper_method == "GET" and tail == ["governance"]:
+                    raw_token, sess = _require_session(headers, store)
+                    access = store.resolve_effective_access(sess["handle"], repo, org_id=org_id)
+                    if not access["allowed"]:
+                        raise AuthorizationError("Caller has no access to this project")
+                    gh_token, _ = store.get_session_github_credentials(raw_token)
+                    if github_api_requester is None and (not gh_token or not sess.get("github_repo_access")):
+                        return _finish(
+                            200,
+                            {
+                                "repo": repo,
+                                "needs_reconnect": True,
+                                "ready": False,
+                                "checks": {
+                                    "pr_template": False,
+                                    "agents_governance": False,
+                                    "pr_review_workflow": False,
+                                    "adopter_check_workflow": False,
+                                    "visuals_workflows": False,
+                                    "branch_protection": False,
+                                },
+                            },
+                        )
+                    state = inspect_repo_governance(gh_token or "", repo, gh_api=github_api_requester)
+                    state["needs_reconnect"] = False
+                    return _finish(200, state)
+
+                if upper_method == "POST" and tail == ["governance", "apply"]:
+                    raw_token, sess = _require_session(headers, store)
+                    access = store.resolve_effective_access(sess["handle"], repo, org_id=org_id)
+                    if not access["allowed"] or access["role"] not in ("owner", "admin"):
+                        raise AuthorizationError("Owner or admin role is required to apply repository governance")
+                    body = _parse_json_body(raw_body) if raw_body else {}
+                    gh_token, _ = store.get_session_github_credentials(raw_token)
+                    if github_api_requester is None and (not gh_token or not sess.get("github_repo_access")):
+                        raise AuthorizationError(
+                            "Reconnect GitHub to grant repository access.",
+                            error_code="github_reconnect_required",
+                        )
+                    state = apply_repo_governance(
+                        gh_token or "",
+                        repo,
+                        strict=bool(body.get("strict", True)),
+                        enable_visuals=bool(body.get("enable_visuals", False)),
+                        capture_command=str(body.get("capture_command") or ""),
+                        setup_command=str(body.get("setup_command") or ""),
+                        gh_api=github_api_requester,
+                    )
+                    store.record_audit(
+                        org_id,
+                        sess["handle"],
+                        "governance.applied",
+                        repo,
+                        {
+                            "strict": bool(body.get("strict", True)),
+                            "applied_via": state.get("applied_via"),
+                            "branch_protection_status": state.get("branch_protection_status"),
+                        },
+                    )
+                    state["needs_reconnect"] = False
+                    return _finish(200, state)
+
                 if upper_method == "GET" and tail == ["reviews"]:
                     _, sess = _require_session(headers, store)
                     return _finish(200, {"reviews": store.list_review_cards(sess["handle"], org_id, repo)})
@@ -812,6 +898,7 @@ def handle_workspace_http(
     github_inviter: Callable[[str, str], bool] | None = None,
     github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
     github_repo_creator: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
+    github_api_requester: GhApiFn | None = None,
 ) -> tuple[int, Any]:
     """Backwards-compatible wrapper returning `(status_code, body)`."""
     status, body, _ = handle_workspace_http_with_headers(
@@ -825,5 +912,6 @@ def handle_workspace_http(
         github_inviter=github_inviter,
         github_repo_lister=github_repo_lister,
         github_repo_creator=github_repo_creator,
+        github_api_requester=github_api_requester,
     )
     return status, body
