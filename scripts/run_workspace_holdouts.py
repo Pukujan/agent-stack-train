@@ -629,6 +629,116 @@ def run_holdouts() -> dict[str, str]:
             )
             assert st == 403
             results["HLD-W8"] = "PASS"
+
+            # HLD-W9: /me/mcp-token -> live /mcp stack_get_governance_and_scope + stack_octo_request -> group tighten -> blocked
+            grp2 = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/groups",
+                method="POST",
+                token=tok_a,
+                body={
+                    "name": "MCP Scoped Devs",
+                    "base_role": "collaborator",
+                    "dev_ledger_and_test_data": True,
+                    "working_key_lease": True,
+                    "lease_actions": ["read", "write"],
+                    "lease_collections": ["dev_memory"],
+                    "lease_ttl_seconds": 900,
+                },
+            )[1]
+            st, _ = _req(
+                base,
+                "/api/workspace/orgs/design-bakery/projects/pukujan/nyc-map-agent/permissions/group-dev",
+                method="PATCH",
+                token=tok_a,
+                body={"group_id": grp2["group_id"]},
+            )
+            assert st == 200
+            st, mcp_tok_res = _req(
+                base,
+                "/api/workspace/me/mcp-token",
+                method="POST",
+                token=tok_gd,
+                body={},
+            )
+            assert st == 201 and mcp_tok_res["token"].startswith("acs_sess_"), (st, mcp_tok_res)
+            mcp_tok = mcp_tok_res["token"]
+
+            st, gov_mcp = _req(
+                base,
+                "/mcp",
+                method="POST",
+                token=mcp_tok,
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stack_get_governance_and_scope",
+                        "arguments": {"repo": "pukujan/nyc-map-agent"},
+                    },
+                },
+            )
+            assert st == 200 and not gov_mcp["result"]["isError"], gov_mcp
+            assert gov_mcp["result"]["structuredContent"]["group_name"] == "MCP Scoped Devs"
+
+            st, ok_write = _req(
+                base,
+                "/mcp",
+                method="POST",
+                token=mcp_tok,
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 902,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stack_octo_request",
+                        "arguments": {
+                            "repo": "pukujan/nyc-map-agent",
+                            "method": "POST",
+                            "path": "/rag/documents",
+                            "collection": "dev_memory",
+                            "body": {"title": "OK"},
+                        },
+                    },
+                },
+            )
+            assert st == 200 and not ok_write["result"]["isError"], ok_write
+            dumped = json.dumps(ok_write)
+            assert dev_secret not in dumped and prod_secret not in dumped and "acs_lease_" not in dumped
+
+            # Tighten group to read-only -> next MCP write fails closed automatically
+            st, _ = _req(
+                base,
+                f"/api/workspace/orgs/design-bakery/groups/{grp2['group_id']}",
+                method="PATCH",
+                token=tok_a,
+                body={"lease_actions": ["read"]},
+            )
+            assert st == 200
+            st, blocked_write = _req(
+                base,
+                "/mcp",
+                method="POST",
+                token=mcp_tok,
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 903,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stack_octo_request",
+                        "arguments": {
+                            "repo": "pukujan/nyc-map-agent",
+                            "method": "POST",
+                            "path": "/rag/documents",
+                            "collection": "dev_memory",
+                            "body": {"title": "Blocked"},
+                        },
+                    },
+                },
+            )
+            assert st == 200 and blocked_write["result"]["isError"], blocked_write
+            results["HLD-W9"] = "PASS"
         finally:
             server.shutdown()
             server.server_close()
@@ -639,5 +749,5 @@ def run_holdouts() -> dict[str, str]:
 
 if __name__ == "__main__":
     summary = run_holdouts()
-    print(json.dumps({"holdouts": summary, "passed": len(summary), "total": 8}, indent=2))
+    print(json.dumps({"holdouts": summary, "passed": len(summary), "total": 9}, indent=2))
     assert all(v == "PASS" for v in summary.values())

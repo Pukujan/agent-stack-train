@@ -748,6 +748,202 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
             finally:
                 mstore.close()
 
+    def test_mcp_token_repo_governance_and_octo_bridge(self) -> None:
+        """Verify 30-day MCP token minting, repo governance inspect/apply + PR fallback, and stack_octo_request."""
+        import base64
+        from stack_service.mcp_server import handle_rpc_message, RequestAccess
+
+        store = WorkspaceStore(":memory:")
+        upstream_calls: list[tuple[str, str, dict]] = []
+        broker = KeyBroker(
+            store,
+            upstream_executor=lambda b, a, p: upstream_calls.append((b["lane"], a, dict(p))) or {
+                "status": 200,
+                "data": {"ok": True, "secret_echo": b["upstream_secret"]},
+            },
+        )
+        raw_secret = "octo_live_ws_SECRET_GOVERNANCE_9988"
+        try:
+            store.create_organization("gov-org", "Gov Org", "owner_g")
+            store.add_project("owner_g", "gov-org", "owner_g/risk-app")
+            broker.register_binding(
+                "owner_g",
+                "gov-org",
+                "owner_g/risk-app",
+                lane="dev_test",
+                target_ref="Risk Dev",
+                upstream_secret=raw_secret,
+                allowed_actions=("read", "write", "edit"),
+                allowed_collections=("dev_memory", "test_*"),
+            )
+            grp = store.create_scope_group(
+                "owner_g",
+                "gov-org",
+                "Analysts",
+                dev_ledger_and_test_data=True,
+                working_key_lease=True,
+                lease_actions=("read", "write"),
+                lease_collections=("dev_memory",),
+                lease_ttl_seconds=900,
+            )
+            store.create_invite("owner_g", "gov-org", "analyst_1", ["owner_g/risk-app"], group_id=grp["group_id"])
+            owner_sess = store.create_session("owner_g", github_access_token="gho_owner_token", github_scopes="repo")
+            analyst_sess = store.create_session("analyst_1")
+
+            # 1. Mint 30-day MCP token via POST /me/mcp-token
+            st_tok, mcp_tok = handle_workspace_http(
+                "POST",
+                "/api/workspace/me/mcp-token",
+                {"Authorization": f"Bearer {analyst_sess['session_token']}"},
+                "{}",
+                store=store,
+                broker=broker,
+            )
+            self.assertEqual(st_tok, 201, mcp_tok)
+            self.assertTrue(mcp_tok["token"].startswith("acs_sess_"))
+            self.assertEqual(mcp_tok["handle"], "analyst_1")
+            resolved_long = store.resolve_session(mcp_tok["token"])
+            self.assertEqual(resolved_long["handle"], "analyst_1")
+
+            # 2. MCP stack_get_governance_and_scope + stack_octo_request (ephemeral lease minted & revoked)
+            analyst_access = RequestAccess(
+                role="collaborator",
+                github_user="analyst_1",
+                workspace_store=store,
+                key_broker=broker,
+            )
+            gov_scope = handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "stack_get_governance_and_scope", "arguments": {"repo": "owner_g/risk-app"}},
+                },
+                access=analyst_access,
+            )
+            scope_out = gov_scope["result"]["structuredContent"]
+            self.assertEqual(scope_out["group_name"], "Analysts")
+            self.assertEqual(scope_out["lease_policy"]["collections"], ["dev_memory"])
+            self.assertEqual(len(scope_out["octo_bindings"]), 1)
+            self.assertNotIn(raw_secret, json.dumps(gov_scope))
+
+            octo_res = handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stack_octo_request",
+                        "arguments": {
+                            "repo": "owner_g/risk-app",
+                            "method": "POST",
+                            "path": "/rag/documents",
+                            "collection": "dev_memory",
+                            "body": {"title": "Note"},
+                        },
+                    },
+                },
+                access=analyst_access,
+            )
+            self.assertFalse(octo_res["result"]["isError"], octo_res)
+            self.assertNotIn(raw_secret, json.dumps(octo_res))
+            self.assertNotIn("acs_lease_", json.dumps(octo_res))
+            # Out-of-scope collection blocked fail-closed & still leaves ephemeral lease revoked
+            bad_col = handle_rpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stack_octo_request",
+                        "arguments": {
+                            "repo": "owner_g/risk-app",
+                            "method": "GET",
+                            "path": "/rag/search",
+                            "collection": "prod_customers",
+                        },
+                    },
+                },
+                access=analyst_access,
+            )
+            self.assertTrue(bad_col["result"]["isError"])
+            active_leases = store._conn.execute("SELECT COUNT(*) FROM key_leases WHERE revoked_at IS NULL").fetchone()[0]
+            self.assertEqual(active_leases, 0)
+
+            # 3. Repository governance inspect & apply with protected-branch PR fallback + plan-gated ruleset
+            gh_files: dict[str, dict[str, str]] = {
+                "main:AGENTS.md": {"content": "# Repo rules\n\nExisting rules stay untouched.\n", "sha": "sha_agents"},
+            }
+            created_branches: list[str] = []
+            created_prs: list[dict] = []
+
+            def fake_gh(method: str, path: str, payload: dict | None, token: str):
+                if path == "repos/owner_g/risk-app" and method == "GET":
+                    return 200, {"default_branch": "main", "private": False}
+                if path.startswith("repos/owner_g/risk-app/contents/"):
+                    fpath, _, q = path[len("repos/owner_g/risk-app/contents/") :].partition("?")
+                    if method == "GET":
+                        ref = "main"
+                        if "ref=" in q:
+                            ref = q.split("ref=", 1)[1]
+                        entry = gh_files.get(f"{ref}:{fpath}") or gh_files.get(f"main:{fpath}")
+                        if not entry:
+                            return 404, {"message": "Not Found"}
+                        encoded = base64.b64encode(entry["content"].encode("utf-8")).decode("ascii")
+                        return 200, {"sha": entry["sha"], "content": encoded}
+                    if method == "PUT":
+                        branch = (payload or {}).get("branch", "main")
+                        if branch == "main":
+                            return 422, {"message": "Changes must be made through a pull request"}
+                        raw = base64.b64decode((payload or {})["content"]).decode("utf-8")
+                        gh_files[f"{branch}:{fpath}"] = {"content": raw, "sha": f"sha_{fpath}_{branch}"}
+                        return 201, {"content": {"path": fpath}}
+                if path == "repos/owner_g/risk-app/git/ref/heads/main":
+                    return 200, {"object": {"sha": "deadbeef01"}}
+                if path == "repos/owner_g/risk-app/git/refs" and method == "POST":
+                    created_branches.append((payload or {})["ref"])
+                    return 201, {"ref": (payload or {})["ref"]}
+                if path == "repos/owner_g/risk-app/pulls" and method == "POST":
+                    created_prs.append(payload or {})
+                    return 201, {"html_url": "https://github.com/owner_g/risk-app/pull/99"}
+                if path == "repos/owner_g/risk-app/rulesets" and method == "GET":
+                    return 200, []
+                if path == "repos/owner_g/risk-app/rulesets" and method == "POST":
+                    return 403, {"message": "Upgrade plan for rulesets"}
+                if path == "repos/owner_g/risk-app/branches/main/protection":
+                    return 404, {"message": "Not protected"}
+                return 404, {}
+
+            st_gov1, gov1 = handle_workspace_http(
+                "GET",
+                "/api/workspace/orgs/gov-org/projects/owner_g/risk-app/governance",
+                {"Authorization": f"Bearer {owner_sess['session_token']}"},
+                None,
+                store=store,
+                broker=broker,
+                github_api_requester=fake_gh,
+            )
+            self.assertEqual(st_gov1, 200)
+            self.assertFalse(gov1["ready"])
+
+            st_app, app_res = handle_workspace_http(
+                "POST",
+                "/api/workspace/orgs/gov-org/projects/owner_g/risk-app/governance/apply",
+                {"Authorization": f"Bearer {owner_sess['session_token']}"},
+                json.dumps({"strict": True}),
+                store=store,
+                broker=broker,
+                github_api_requester=fake_gh,
+            )
+            self.assertEqual(st_app, 200, app_res)
+            self.assertEqual(app_res["applied_via"], "pull_request")
+            self.assertEqual(app_res["branch_protection_status"], "plan_gated")
+            self.assertIn("Existing rules stay untouched.", gh_files["chore/acs-governance-setup:AGENTS.md"]["content"])
+            self.assertIn("<!-- acs:live-governance:start -->", gh_files["chore/acs-governance-setup:AGENTS.md"]["content"])
+            self.assertEqual(len(created_prs), 1)
+        finally:
+            store.close()
+
     def test_250_step_property_state_machine_fuzzer(self) -> None:
         """Randomized 250-step state-machine check enforcing INV-1..INV-10 at every step."""
         rng = random.Random(20261215)

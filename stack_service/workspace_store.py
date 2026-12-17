@@ -448,6 +448,21 @@ class WorkspaceStore:
         """Return current epoch timestamp from configured clock."""
         return float(self._now())
 
+    def record_audit(
+        self,
+        org_id: str,
+        actor_handle: str,
+        action: str,
+        target: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist one workspace audit event outside an existing store transaction."""
+        norm_org = normalize_org_id(org_id)
+        norm_actor = normalize_handle(actor_handle)
+        with self._lock:
+            self._audit(norm_org, norm_actor, action, target, detail)
+            self._conn.commit()
+
     def _audit(
         self,
         org_id: str,
@@ -1704,7 +1719,7 @@ class WorkspaceStore:
         norm_email = email.strip().lower() if isinstance(email, str) and email.strip() else None
         if norm_email is not None and not _EMAIL_RE.match(norm_email):
             raise ValidationError("Invalid email format")
-        if ttl_seconds < 1 or ttl_seconds > 604800:
+        if ttl_seconds < 1 or ttl_seconds > 2592000:
             raise ValidationError("Session TTL out of bounds")
         norm_default_org = normalize_org_id(default_org_id) if default_org_id else None
         clean_gh_token = (

@@ -1,4 +1,4 @@
-"""Thin per-machine CLI and 6-tool hosted Agent Stack MCP service."""
+"""Thin per-machine CLI and 8-tool hosted Agent Stack MCP service."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "stack_explain_failure",
     "stack_record_decision",
     "stack_audit_health",
+    "stack_get_governance_and_scope",
+    "stack_octo_request",
 )
 
 __all__ = ["__version__", "TOOL_NAMES"]

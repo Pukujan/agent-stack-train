@@ -95,9 +95,9 @@ class _FakeOctoClient:
 
 
 class StackServiceTests(unittest.TestCase):
-    def test_exact_six_tool_cap_enforced(self) -> None:
+    def test_exact_eight_tool_cap_enforced(self) -> None:
         names = tuple(t["name"] for t in TOOL_DEFINITIONS)
-        self.assertEqual(len(TOOL_DEFINITIONS), 6)
+        self.assertEqual(len(TOOL_DEFINITIONS), 8)
         self.assertEqual(names, TOOL_NAMES)
 
     def test_start_task_enforces_collection_budget_and_redaction(self) -> None:
@@ -306,7 +306,7 @@ class StackServiceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in lines], [1, 2, 3])
-        self.assertEqual(len(lines[1]["result"]["tools"]), 6)
+        self.assertEqual(len(lines[1]["result"]["tools"]), 8)
         self.assertFalse(lines[2]["result"]["isError"])
 
     def test_http_transport_auth_health_and_tool_call(self) -> None:
@@ -318,7 +318,7 @@ class StackServiceTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 health = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(health["tools"], 6)
+                self.assertEqual(health["tools"], 8)
 
             unauth_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/mcp",
@@ -342,7 +342,7 @@ class StackServiceTests(unittest.TestCase):
             with urllib.request.urlopen(auth_req, timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 rpc = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(len(rpc["result"]["tools"]), 6)
+                self.assertEqual(len(rpc["result"]["tools"]), 8)
         finally:
             server.shutdown()
             server.server_close()

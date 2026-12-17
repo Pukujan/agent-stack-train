@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import pr_assets, pr_review, verification_receipt
+from . import pr_assets, pr_check, pr_review, verification_receipt
 from .pr_card import check_pr_card
 from .pr_issue import plain_steps
 
@@ -55,6 +55,11 @@ def add_parsers(sub: Any) -> None:
     p_review.add_argument("--ignore-check", action="append", default=[], help="a CI check name to leave out")
     p_review.add_argument("--steps-verdict", help="the issue's plain steps as run by the tests (JSON)")
     p_review.add_argument("--out", help="also write the pull-request comment to this file")
+    p_review.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail closed when the card, issue link, visuals, receipt, or PR sections fail checks",
+    )
 
     p_receipt = sub.add_parser("verify-receipt", help="record the checks you ran, for CI to compare")
     receipt_sub = p_receipt.add_subparsers(dest="receipt_command", required=True)
@@ -126,6 +131,7 @@ def _steps(args: argparse.Namespace) -> int:
 
 
 def _review(args: argparse.Namespace) -> int:
+    strict = bool(getattr(args, "strict", False))
     try:
         if args.from_json:
             data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
@@ -145,9 +151,20 @@ def _review(args: argparse.Namespace) -> int:
         if args.post and not args.from_json:
             for line in pr_review.post(args.repo, data, review):
                 print(f"COMMENT {line}")
+        if strict:
+            body = str(data["pr"].get("body") or "")
+            shape_errors, _ = pr_check.check_pr_body(body)
+            blocking = [f for f in review.all_findings() if f.code != "ci-pending"]
+            if blocking or shape_errors:
+                for err in shape_errors:
+                    print(f"STRICT PR-SHAPE ERROR: {err}")
+                for finding in blocking:
+                    print(f"STRICT FINDING [{finding.code}]: {finding.text}")
+                return 1
     except (RuntimeError, OSError, ValueError, KeyError) as exc:
         # Warnings mode: a review that cannot run says so and never fails the check.
         print(f"WARNING: the pull-request review could not run: {exc}")
+        return 1 if strict else 0
     return 0
 
 
