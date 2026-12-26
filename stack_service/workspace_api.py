@@ -260,6 +260,7 @@ def handle_workspace_http_with_headers(
     *,
     store: WorkspaceStore,
     broker: KeyBroker,
+    allow_unverified_session: bool = False,
     github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
     github_inviter: Callable[[str, str], bool] | None = None,
     github_oauth_config: tuple[str, str] | None = None,
@@ -399,11 +400,13 @@ def handle_workspace_http_with_headers(
                 if not resolved:
                     raise AuthenticationError("GitHub token verification failed")
                 handle, email = resolved
-            else:
+            elif allow_unverified_session:
                 handle = str(body.get("github_handle") or "").strip()
                 email = body.get("email")
                 if not handle:
                     raise ValidationError("github_handle is required")
+            else:
+                raise AuthenticationError("Sign in through GitHub to verify your identity")
             ttl = int(body.get("ttl_seconds") or 86400)
             result = store.create_session(
                 handle,
@@ -521,6 +524,7 @@ def handle_workspace_http_with_headers(
             ttl = int(body.get("ttl_seconds") or 30 * 86400)
             issued = store.create_session(
                 sess["handle"],
+                startup_parent=sess["session_id"],
                 email=sess.get("email"),
                 default_org_id=sess.get("default_org_id"),
                 ttl_seconds=ttl,
@@ -533,6 +537,7 @@ def handle_workspace_http_with_headers(
                     "handle": sess["handle"],
                     "mcp_url": f"{public_origin}/mcp",
                     "expires_at": issued["expires_at"],
+                    "github_context_expires_at": min(sess["expires_at"], issued["expires_at"]) if sess["github_repo_access"] else None,
                 },
                 mask_acs_tokens=False,
             )
@@ -600,6 +605,10 @@ def handle_workspace_http_with_headers(
                 _, sess = _require_session(headers, store)
                 repo_filter = query.get("repo", [None])[0]
                 return _finish(200, store.get_team_roster(sess["handle"], org_id, repo=repo_filter))
+
+            if upper_method == "DELETE" and len(sub) == 2 and sub[0] == "members":
+                _, sess = _require_session(headers, store)
+                return _finish(200, store.remove_org_member(sess["handle"], org_id, sub[1]))
 
             if upper_method == "GET" and sub == ["groups"]:
                 _, sess = _require_session(headers, store)
@@ -730,7 +739,18 @@ def handle_workspace_http_with_headers(
 
                 if upper_method == "GET" and tail == ["bindings"]:
                     _, sess = _require_session(headers, store)
-                    return _finish(200, {"org_id": org_id, "repo": repo, "bindings": broker.list_bindings(sess["handle"], org_id, repo)})
+                    bindings = broker.list_bindings(sess["handle"], org_id, repo)
+                    # The site can show whether this server offers the tools before
+                    # issuing a personal token. This never claims a task or grants access.
+                    from .mcp_tools import TOOL_DEFINITIONS, TOOL_HANDLERS
+                    advertised = {tool["name"] for tool in TOOL_DEFINITIONS}
+                    required = {"stack_start_task", "stack_get_governance_and_scope", "stack_coordinate_task"}
+                    return _finish(200, {
+                        "org_id": org_id, "repo": repo, "bindings": bindings,
+                        "review_tools_available": required <= advertised and all(
+                            callable(TOOL_HANDLERS.get(tool)) for tool in required
+                        ),
+                    })
 
                 if upper_method == "POST" and tail == ["leases"]:
                     _, sess = _require_session(headers, store)
@@ -897,6 +917,7 @@ def handle_workspace_http(
     *,
     store: WorkspaceStore,
     broker: KeyBroker,
+    allow_unverified_session: bool = False,
     github_user_resolver: Callable[[str], tuple[str, str | None] | None] | None = None,
     github_inviter: Callable[[str, str], bool] | None = None,
     github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
@@ -911,6 +932,7 @@ def handle_workspace_http(
         raw_body,
         store=store,
         broker=broker,
+        allow_unverified_session=allow_unverified_session,
         github_user_resolver=github_user_resolver,
         github_inviter=github_inviter,
         github_repo_lister=github_repo_lister,

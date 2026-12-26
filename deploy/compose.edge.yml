@@ -1,17 +1,43 @@
 # Edge network attachment for Cloudflare tunnel ingress on the VPS.
 # Pass both compose files in Komodo (file_paths = ["compose.yml", "compose.edge.yml"])
 # and set AGENT_STACK_EDGE_NETWORK in the server-side env file.
-# This is a single-container stateless service, so attach only to the existing
-# external edge network instead of allocating an unused default bridge subnet.
+# A fresh, networkless job reads the current checkout. ACS keeps a stable
+# volume when Komodo replaces a checkout directory. See STUDIO_KIT.md.
 
 services:
+  studio-kit-refresh:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    network_mode: none
+    restart: "no"
+    read_only: true
+    healthcheck:
+      disable: true
+    entrypoint: ["python", "-B", "/app/scripts/refresh_studio_kit.py"]
+    command: ["--refresh"]
+    volumes:
+      - type: bind
+        source: ${STUDIO_KIT_HOST_PATH:-/home/ubuntu/apps/studio-kit}
+        target: /studio-kit-source
+        read_only: true
+        bind:
+          create_host_path: false
+      - studio-kit-snapshot:/app/studio-kit-data
+
   agent-stack-mcp:
+    depends_on:
+      studio-kit-refresh:
+        condition: service_completed_successfully
     environment:
-      STUDIO_KIT_DIR: /studio-kit
+      STUDIO_KIT_DIR: /app/studio-kit-data/store/current
       AGENT_STACK_ALLOWED_OWNERS: ${AGENT_STACK_ALLOWED_OWNERS:-Pukujan,pukujan-lab-2}
       COMMAND_CENTER_PUBLISH_TOKENS: ${COMMAND_CENTER_PUBLISH_TOKENS:-}
+      ACS_EDITORIAL_PROJECTS: ${ACS_EDITORIAL_PROJECTS:-}
     volumes:
-      - ${STUDIO_KIT_HOST_PATH:-/home/ubuntu/apps/studio-kit}:/studio-kit:ro
+      - studio-kit-snapshot:/app/studio-kit-data:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)); exit(0 if d.get('studio_kit') and d.get('workspace_enabled') else 1)"]
     networks:
       - edge
 
@@ -19,3 +45,6 @@ networks:
   edge:
     name: ${AGENT_STACK_EDGE_NETWORK:-edge}
     external: true
+
+volumes:
+  studio-kit-snapshot: {}

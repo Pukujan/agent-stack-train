@@ -29,7 +29,8 @@ class ManagedWorktreeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="continuity-managed-worktrees-")
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        # PCM and Git report physical paths, including macOS's /private/tmp for /tmp.
+        self.base = Path(self.temp.name).resolve()
         self.registry_environment = patch.dict(os.environ, {"LOCALAPPDATA": str(self.base / "appdata")})
         self.registry_environment.start()
         self.addCleanup(self.registry_environment.stop)
@@ -139,14 +140,18 @@ class ManagedWorktreeTests(unittest.TestCase):
     def test_create_reuses_registered_checkout_on_another_drive(self) -> None:
         from continuity.cli import register_local_workspace
 
+        # On Windows the checkout and temp directory can be on different drives.
+        # A POSIX anchor is always /, so use a second independent temp directory.
+        drive = Path(__file__).resolve().anchor if os.name == "nt" else None
         try:
-            other_volume = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().anchor)
+            other_volume = tempfile.TemporaryDirectory(dir=drive)
         except PermissionError:
-            # Hosted Unix runners generally cannot create temporary roots at `/`.
-            # Keep a separate-root reuse test there; Windows exercises another volume.
+            if drive is None:
+                raise
             other_volume = tempfile.TemporaryDirectory()
         self.addCleanup(other_volume.cleanup)
-        other = Path(other_volume.name) / "other-drive-checkout"
+        other = Path(other_volume.name).resolve() / "other-drive-checkout"
+        self.assertFalse(other.is_relative_to(self.base))
         subprocess.run(
             ["git", "clone", str(self.remote), str(other)],
             cwd=self.base,
@@ -529,7 +534,7 @@ class WorkspaceMigrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="continuity-migration-")
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.registry_environment = patch.dict(os.environ, {"LOCALAPPDATA": str(self.base / "appdata")})
         self.registry_environment.start()
         self.addCleanup(self.registry_environment.stop)
@@ -663,7 +668,7 @@ class WorkspaceMigrationTests(unittest.TestCase):
 class WorktreeStorageExperimentTests(unittest.TestCase):
     def test_repeated_worktrees_share_git_objects_but_keep_checkout_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="continuity-worktree-storage-") as temp_dir:
-            root = Path(temp_dir)
+            root = Path(temp_dir).resolve()
             source = root / "source"
             source.mkdir()
 

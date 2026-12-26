@@ -1,6 +1,6 @@
 """Stdlib-only JSON-RPC 2.0 MCP server (stdio + HTTP transports).
 
-Exposes strictly the 6 high-level workflow tools in ``mcp_tools.py`` plus
+Exposes the high-level workflow tools in ``mcp_tools.py`` plus
 read-only Studio Kit MCP Resources (``resources/list``, ``resources/read``).
 Logs go to ``stderr`` only so ``stdio`` JSON-RPC framing stays clean.
 """
@@ -26,7 +26,7 @@ from . import __version__
 from .key_broker import KeyBroker
 from .mcp_tools import TOOL_DEFINITIONS, TOOL_HANDLERS, redact_secrets
 from .repo_governance import GhApiFn
-from .studio_kit import list_studio_kit_resources, read_studio_kit_resource, resolve_studio_kit_dir
+from .studio_kit import list_studio_kit_resources, read_studio_kit_resource, studio_kit_ready
 from .workspace_api import handle_workspace_http_with_headers
 from .workspace_store import WorkspaceError, WorkspaceStore, normalize_repo
 
@@ -40,6 +40,7 @@ _ACCESS_AWARE_TOOLS = frozenset(
         "stack_record_decision",
         "stack_get_governance_and_scope",
         "stack_octo_request",
+        "stack_coordinate_task",
     }
 )
 
@@ -53,6 +54,9 @@ class RequestAccess:
     github_repo: str | None = None
     github_token: str | None = None
     octo_key: str | None = None
+    workspace_session: bool = False
+    session_id: str | None = None
+    runner_token: str | None = None
     allow_server_octo: bool = True
     publish_unlocked: bool = False
     studio_kit_dir: Path | str | None = None
@@ -62,6 +66,9 @@ class RequestAccess:
     def as_tool_context(self) -> dict[str, Any]:
         return {
             "role": self.role,
+            "workspace_session": self.workspace_session,
+            "_session_id": self.session_id,
+            "_runner_token": self.runner_token,
             "github_user": self.github_user,
             "github_repo": self.github_repo,
             "github_token": self.github_token,
@@ -74,7 +81,7 @@ class RequestAccess:
         }
 
     def secrets(self) -> tuple[str, ...]:
-        base = [s for s in (self.octo_key or "", self.github_token or "") if s]
+        base = [s for s in (self.octo_key or "", self.github_token or "", self.runner_token or "") if s]
         if self.key_broker is not None:
             base.extend(self.key_broker.all_upstream_secrets())
         return tuple(dict.fromkeys(base))
@@ -254,6 +261,14 @@ def handle_rpc_message(message: Any, *, access: RequestAccess | None = None) -> 
             req_id,
             {
                 "protocolVersion": PROTOCOL_VERSION,
+                "instructions": (
+                    "When the app supplies a trusted ACS review hook, it owns startup, claims and delivery. "
+                    "Do not duplicate those steps from another connection. Otherwise follow these steps. "
+                    "Start project work with stack_start_task and inspect current issue, project and decision status. "
+                    "Use stack_coordinate_task for exclusive issue ownership before editing. "
+                    "Keep checkpoints and GitHub receipts current. Prepare plain visual PRs with stack_prepare_pr. "
+                    "Leave approval and merging to the owner."
+                ),
                 "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "agent-stack-mcp", "version": __version__},
             },
@@ -271,7 +286,7 @@ def handle_rpc_message(message: Any, *, access: RequestAccess | None = None) -> 
             return _jsonrpc_error(req_id, -32602, "Resource `uri` is required", extra_secrets)
         try:
             content = read_studio_kit_resource(uri.strip(), base_dir=kit_dir)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, OSError) as exc:
             return _jsonrpc_error(req_id, -32602, str(exc), extra_secrets)
         return _jsonrpc_result(req_id, {"contents": [content]})
 
@@ -383,6 +398,8 @@ def _authorize_request(
     if workspace_store is not None and bearer.startswith("acs_sess_"):
         try:
             sess = workspace_store.resolve_session(bearer)
+            project_token = workspace_store.github_for_startup(bearer)
+            runner_token = (headers.get("X-ACS-Runner-Token") or "").strip() or None
         except WorkspaceError:
             return None
         if hdr_gh_repo:
@@ -398,22 +415,25 @@ def _authorize_request(
                 role=access["role"],
                 github_user=sess["handle"],
                 github_repo=norm_repo,
-                github_token=hdr_gh_token,
-                octo_key=hdr_octo_key,
-                allow_server_octo=bool(perms["dev_ledger_and_test_data"] or access["role"] == "owner"),
+                github_token=project_token or hdr_gh_token,
+                workspace_session=True,
+                session_id=sess["session_id"],
+                runner_token=runner_token,
+                allow_server_octo=False,
                 publish_unlocked=bool(perms["publisher"] or access["role"] == "owner"),
                 studio_kit_dir=studio_kit_dir,
                 workspace_store=workspace_store,
                 key_broker=key_broker,
             )
-        is_any_owner = any(org.get("base_role") == "owner" for org in sess.get("orgs", []))
         return RequestAccess(
-            role="owner" if is_any_owner else "collaborator",
+            role="collaborator",
             github_user=sess["handle"],
-            github_token=hdr_gh_token,
-            octo_key=hdr_octo_key,
-            allow_server_octo=is_any_owner,
-            publish_unlocked=is_any_owner,
+            github_token=project_token or hdr_gh_token,
+            workspace_session=True,
+            session_id=sess["session_id"],
+            runner_token=runner_token,
+            allow_server_octo=False,
+            publish_unlocked=False,
             studio_kit_dir=studio_kit_dir,
             workspace_store=workspace_store,
             key_broker=key_broker,
@@ -497,6 +517,7 @@ def create_http_server(
     github_repo_lister: Callable[[str], list[dict[str, Any]]] | None = None,
     github_repo_creator: Callable[[str, str, str, bool], dict[str, Any]] | None = None,
     github_api_requester: GhApiFn | None = None,
+    allow_unverified_session: bool = False,
 ) -> ThreadingHTTPServer:
     """Create the HTTP MCP + workspace + healthcheck server without blocking."""
     if auth_token == "":
@@ -506,8 +527,8 @@ def create_http_server(
     else:
         expected_token = os.environ.get("AGENT_STACK_MCP_TOKEN") or None
 
-    explicit_open_mode = auth_token == "" or (
-        expected_token is None and github_verifier is None and octo_verifier is None
+    explicit_open_mode = workspace_store is None and host in {"localhost", "127.0.0.1", "::1"} and (
+        auth_token == "" or (expected_token is None and github_verifier is None and octo_verifier is None)
     )
     owners = _allowed_owners(allowed_owners)
     gh_verify = github_verifier or _default_github_verifier
@@ -519,7 +540,8 @@ def create_http_server(
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            print(f"[agent-stack-mcp] {self.address_string()} - {format % args}", file=sys.stderr)
+            # Never log query strings, including OAuth codes and redirect state.
+            print(f"[agent-stack-mcp] {self.command} {self.path.split('?', 1)[0]}", file=sys.stderr)
 
         def _send_json(
             self,
@@ -578,6 +600,7 @@ def create_http_server(
                 github_repo_lister=github_repo_lister,
                 github_repo_creator=github_repo_creator,
                 github_api_requester=github_api_requester,
+                allow_unverified_session=allow_unverified_session,
             )
             self._send_json(status, payload, extra_headers=extra_headers)
             return True
@@ -604,7 +627,7 @@ def create_http_server(
                         "service": "agent-stack-mcp",
                         "version": __version__,
                         "tools": len(TOOL_DEFINITIONS),
-                        "studio_kit": resolve_studio_kit_dir(studio_kit_dir) is not None,
+                        "studio_kit": studio_kit_ready(studio_kit_dir),
                         "workspace_enabled": workspace_store is not None,
                     },
                 )

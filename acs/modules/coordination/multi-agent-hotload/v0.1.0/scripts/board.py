@@ -113,6 +113,13 @@ class Board:
             raise BoardError(f"{action} needs --agent")
         with self._locked():
             data = self.read()
+            # A retried claim or release must keep its first timestamp and event.
+            # Only the immediately preceding action on this task can be a retry.
+            current = data["tasks"].get(task_id)
+            if current and action != "add" and current.get("history"):
+                previous = current["history"][-1]
+                if (previous["agent"], previous["action"], previous.get("note", "")) == (agent, action, note):
+                    return current
             task = apply(data["tasks"])
             forced = task.pop("_forced", False)
             entry = {"ts": now(), "agent": agent, "action": action}

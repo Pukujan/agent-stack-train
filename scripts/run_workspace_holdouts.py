@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 
 from stack_service.key_broker import KeyBroker  # noqa: E402
 from stack_service.mcp_server import create_http_server  # noqa: E402
-from stack_service.workspace_store import NotFoundError, WorkspaceStore  # noqa: E402
+from stack_service.workspace_store import WorkspaceStore  # noqa: E402
 
 
 def _req(
@@ -71,6 +71,7 @@ def run_holdouts() -> dict[str, str]:
         server = create_http_server(
             "127.0.0.1",
             0,
+            allow_unverified_session=True,
             auth_token="holdout-owner-svc",
             workspace_store=store,
             key_broker=broker,

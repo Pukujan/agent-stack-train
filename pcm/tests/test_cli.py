@@ -435,7 +435,8 @@ class ContinuityTests(unittest.TestCase):
         self.assertTrue(any("helper repository" in error for error in errors), errors)
 
     def test_preflight_rejects_continuity_looking_but_invalid_target(self) -> None:
-        root = Path(tempfile.mkdtemp(prefix="continuity-preflight-invalid-"))
+        # Compare both diagnostics for the same physical root even when /tmp is a symlink.
+        root = Path(tempfile.mkdtemp(prefix="continuity-preflight-invalid-")).resolve()
         self.addCleanup(shutil.rmtree, root, True)
         (root / ".continuity").mkdir(parents=True)
         (root / ".continuity" / "config.json").write_text(
@@ -484,7 +485,7 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(validate_repo(root), [])
 
     def test_unavailable_canonical_state_is_reported_without_traceback(self) -> None:
-        root = self.copy_fixture("valid-minimal")
+        root = self.copy_fixture("valid-minimal").resolve()
         task = root / "tasks" / "TASK-PCM-0001-example.md"
         original_read = Path.read_text
 
