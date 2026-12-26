@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout, suppress
 from pathlib import Path
+from unittest.mock import patch
 
 from continuity.cli import github_pr_template, main
 from continuity.pr_assets import Capture, asset_url, render_visuals_comment, validate_capture
@@ -160,6 +161,15 @@ class ReceiptTests(unittest.TestCase):
         home = str(Path.home())
         command = f"{home}/bin/python -m pytest --token ghp_{'a' * 36} {Path.cwd()}/tests"
         self.assertEqual(redact(command), "~/bin/python -m pytest --token [redacted] ./tests")
+
+    @unittest.skipUnless(os.name == "posix", "macOS path spellings")
+    def test_macos_receipt_hides_both_spellings_of_home_and_checkout(self) -> None:
+        home = "/var/folders/receipt/T/home"
+        checkout = f"{home}/project"
+        command = f"/private{home}/bin/python {home}/bin/tool /private{checkout}/tests {checkout}/src"
+        for prefix in ("/private", "") if sys.platform == "darwin" else ("/private",):
+            with self.subTest(prefix=prefix), patch.dict(os.environ, {"HOME": prefix + home}):
+                self.assertEqual(redact(command, Path(prefix + checkout)), "~/bin/python ~/bin/tool ./tests ./src")
 
     def test_ci_that_has_not_finished_is_said_plainly(self) -> None:
         body = load_case("good-small-fix")["data"]["pr"]["body"]

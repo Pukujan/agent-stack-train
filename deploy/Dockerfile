@@ -14,6 +14,9 @@ RUN python -m pip install --no-cache-dir /app/pcm /app \
     && chown -R appuser:appuser /app
 
 USER appuser
+# Seed a writable subdirectory for the edge snapshot volume at first mount.
+# The refresh job runs as this user. The ACS service mounts the volume read-only.
+RUN mkdir -p /app/studio-kit-data/store
 ENV AGENT_STACK_ROOT=/app \
     PYTHONUNBUFFERED=1
 

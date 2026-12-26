@@ -16,6 +16,8 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -80,6 +82,33 @@ def _normalize_lease_collections(raw: Any, *, default_all: bool = True) -> list[
     if "*" in cleaned:
         return ["*"]
     return sorted(set(cleaned))
+
+
+def pattern_covers(parent: str, child: str) -> bool:
+    if parent == "*" or parent == child:
+        return True
+    if parent.endswith("*"):
+        return child.startswith(parent[:-1])
+    return False
+
+
+def intersect_collection_patterns(binding_cols: Sequence[str], member_cols: Sequence[str]) -> list[str]:
+    """Return the narrowest collection patterns simultaneously covered by both binding and member/group."""
+    if list(binding_cols) == ["*"]:
+        return list(member_cols)
+    if list(member_cols) == ["*"]:
+        return list(binding_cols)
+    overlap: list[str] = []
+    for mc in member_cols:
+        if any(pattern_covers(bc, mc) for bc in binding_cols):
+            overlap.append(mc)
+    for bc in binding_cols:
+        if any(pattern_covers(mc, bc) for mc in member_cols):
+            overlap.append(bc)
+    deduped = sorted(set(overlap))
+    if not deduped:
+        raise AuthorizationError("Teammate group collections do not overlap project key scopes")
+    return deduped
 
 
 def _normalize_lease_ttl(raw: Any, *, default: int = 3600) -> int:
@@ -425,6 +454,8 @@ class WorkspaceStore:
                         f"ALTER TABLE {tbl} ADD COLUMN lease_ttl_seconds INTEGER NOT NULL DEFAULT 3600"
                     )
             sess_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "startup_parent" not in sess_cols:
+                self._conn.execute("ALTER TABLE sessions ADD COLUMN startup_parent TEXT")
             if "github_access_token" not in sess_cols:
                 self._conn.execute("ALTER TABLE sessions ADD COLUMN github_access_token TEXT")
             if "github_scopes" not in sess_cols:
@@ -447,6 +478,13 @@ class WorkspaceStore:
     def now(self) -> float:
         """Return current epoch timestamp from configured clock."""
         return float(self._now())
+
+    @contextmanager
+    def _access_transaction(self) -> Iterator[None]:
+        """Serialize authorization checks and grants across SQLite connections."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
 
     def record_audit(
         self,
@@ -589,6 +627,67 @@ class WorkspaceStore:
             if ROLE_RANK[member["base_role"]] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can add projects")
 
+    def remove_org_member(self, actor_handle: str, org_id: str, target_handle: str) -> dict[str, Any]:
+        """Revoke a teammate's access to this organization without signing them out elsewhere."""
+        actor = normalize_handle(actor_handle)
+        org = normalize_org_id(org_id)
+        target = normalize_handle(target_handle)
+        with self._access_transaction():
+            role = self._require_member(org, actor)["base_role"]
+            if role not in {"owner", "admin"}:
+                raise AuthorizationError("Only owners or admins can remove teammates")
+            member = self._conn.execute(
+                "SELECT base_role, email FROM org_members WHERE org_id = ? AND handle = ?",
+                (org, target),
+            ).fetchone()
+            if member is None:
+                raise NotFoundError("Teammate not found in organization")
+            if member["base_role"] == "owner" or self._require_org(org)["owner_handle"] == target:
+                raise AuthorizationError("The organization owner cannot be removed")
+            if role == "admin" and member["base_role"] not in {"collaborator", "reviewer"}:
+                raise AuthorizationError("Only the owner can remove an admin")
+
+            ts = self.now()
+            leases = self._conn.execute(
+                """
+                UPDATE key_leases SET revoked_at = ?
+                WHERE org_id = ? AND handle = ? AND revoked_at IS NULL
+                RETURNING lease_id, repo, lane
+                """,
+                (ts, org, target),
+            ).fetchall()
+            # A pending grant to an old sign-in email or issued by a departing
+            # admin must not restore access on a later sign-in.
+            invites = self._conn.execute(
+                """
+                UPDATE invites SET status = 'revoked', revoked_at = ?
+                WHERE org_id = ? AND status = 'pending' AND (
+                    created_by = ? OR (target_kind = 'handle' AND target_value = ?)
+                    OR (target_kind = 'email' AND (
+                        target_value = ? OR target_value IN (SELECT email FROM sessions WHERE handle = ?)
+                    ))
+                )
+                RETURNING invite_id
+                """,
+                (ts, org, target, target, member["email"], target),
+            ).fetchall()
+            removed = self._conn.execute(
+                "DELETE FROM project_permissions WHERE org_id = ? AND handle = ?", (org, target)
+            ).rowcount
+            self._conn.execute(
+                "UPDATE sessions SET default_org_id = NULL WHERE default_org_id = ? AND handle = ?",
+                (org, target),
+            )
+            self._conn.execute("DELETE FROM org_members WHERE org_id = ? AND handle = ?", (org, target))
+            for lease in leases:
+                self._audit(org, actor, "lease.revoked", f"{lease['repo']}:{lease['lane']}",
+                            {"lease_id": lease["lease_id"], "reason": "member.removed"})
+            for invite in invites:
+                self._audit(org, actor, "invite.revoked", invite["invite_id"], {"reason": "member.removed"})
+            counts = {"revoked_leases": len(leases), "revoked_invites": len(invites), "removed_projects": removed}
+            self._audit(org, actor, "member.removed", target, counts)
+        return {"org_id": org, "handle": target, "removed": True, **counts}
+
     def add_project(
         self,
         actor_handle: str,
@@ -701,28 +800,26 @@ class WorkspaceStore:
         norm_handle = normalize_handle(handle)
         norm_repo = normalize_repo(repo)
         with self._lock:
-            if org_id is not None:
-                norm_org = normalize_org_id(org_id)
-                proj_rows = self._conn.execute(
-                    "SELECT org_id, repo FROM projects WHERE org_id = ? AND repo = ?",
-                    (norm_org, norm_repo),
-                ).fetchall()
-            else:
-                proj_rows = self._conn.execute(
-                    """
-                    SELECT p.org_id, p.repo
-                    FROM projects p
-                    JOIN org_members m ON m.org_id = p.org_id
-                    WHERE p.repo = ? AND m.handle = ?
-                    ORDER BY p.created_at ASC
-                    """,
-                    (norm_repo, norm_handle),
-                ).fetchall()
-
-            if not proj_rows:
+            norm_org = normalize_org_id(org_id) if org_id is not None else None
+            # A repository slug alone is ambiguous when two organizations
+            # independently grant access to the same repository.
+            projects = self._conn.execute(
+                """
+                SELECT p.org_id, m.base_role
+                FROM projects p
+                JOIN org_members m ON m.org_id = p.org_id
+                LEFT JOIN project_permissions g
+                  ON g.org_id = p.org_id AND g.repo = p.repo AND g.handle = m.handle
+                WHERE p.repo = ? AND m.handle = ? AND (? IS NULL OR p.org_id = ?)
+                  AND (m.base_role IN ('owner', 'admin') OR g.handle IS NOT NULL)
+                LIMIT 2
+                """,
+                (norm_repo, norm_handle, norm_org, norm_org),
+            ).fetchall()
+            if len(projects) != 1:
                 return {
                     "allowed": False,
-                    "org_id": normalize_org_id(org_id) if org_id else None,
+                    "org_id": norm_org,
                     "repo": norm_repo,
                     "role": None,
                     "group_id": None,
@@ -739,32 +836,8 @@ class WorkspaceStore:
                     },
                 }
 
-            chosen_org = proj_rows[0]["org_id"]
-            member = self._conn.execute(
-                "SELECT base_role FROM org_members WHERE org_id = ? AND handle = ?",
-                (chosen_org, norm_handle),
-            ).fetchone()
-            if member is None:
-                return {
-                    "allowed": False,
-                    "org_id": chosen_org,
-                    "repo": norm_repo,
-                    "role": None,
-                    "group_id": None,
-                    "group_name": None,
-                    "lease_policy": {"actions": [], "collections": [], "ttl_seconds": 3600},
-                    "permissions": {
-                        "acs_studio_kit": False,
-                        "dev_ledger_and_test_data": False,
-                        "live_app_data": False,
-                        "publisher": False,
-                        "working_key_lease": False,
-                        "prod_data": False,
-                        "server_management": False,
-                    },
-                }
-
-            base_role = member["base_role"]
+            chosen_org = projects[0]["org_id"]
+            base_role = projects[0]["base_role"]
             perm = self._conn.execute(
                 "SELECT * FROM project_permissions WHERE org_id = ? AND repo = ? AND handle = ?",
                 (chosen_org, norm_repo, norm_handle),
@@ -853,6 +926,45 @@ class WorkspaceStore:
     # ------------------------------------------------------------------
     # Saved Team Groups & Per-Member Scopes
     # ------------------------------------------------------------------
+
+    def _narrow_active_leases(
+        self, org_id: str, *, repo: str | None = None, handle: str | None = None,
+        group_id: str | None = None, deleting_group: bool = False,
+    ) -> None:
+        """A later grant must never restore scopes removed from an existing token."""
+        leases = self._conn.execute(
+            """
+            SELECT l.lease_id, l.repo, l.handle, l.lane, l.scopes_json, l.collections_json
+            FROM key_leases l JOIN project_permissions p USING (org_id, repo, handle)
+            WHERE l.org_id = ? AND l.revoked_at IS NULL AND l.expires_at > ?
+              AND (p.group_id = ? OR (l.repo = ? AND l.handle = ?))
+            """,
+            (org_id, self.now(), group_id, repo, handle),
+        ).fetchall()
+        for lease in leases:
+            access = self.resolve_effective_access(lease["handle"], lease["repo"], org_id=org_id)
+            if access["role"] == "owner":
+                continue
+            perms = access["permissions"]
+            policy = access["lease_policy"]
+            actions = set(json.loads(lease["scopes_json"])).intersection(policy["actions"])
+            lane_enabled = (perms["live_app_data"] if lease["lane"] == "prod"
+                            else perms["dev_ledger_and_test_data"] or perms["working_key_lease"])
+            if deleting_group or not lane_enabled:
+                actions.clear()
+            collections = json.loads(lease["collections_json"])
+            try:
+                collections = intersect_collection_patterns(collections, policy["collections"])
+            except AuthorizationError:
+                actions.clear()
+            self._conn.execute(
+                """
+                UPDATE key_leases SET scopes_json = ?, collections_json = ?,
+                    expires_at = MIN(expires_at, created_at + ?)
+                WHERE lease_id = ?
+                """,
+                (json.dumps(sorted(actions)), json.dumps(collections), policy["ttl_seconds"], lease["lease_id"]),
+            )
 
     @staticmethod
     def _serialize_scope_group(row: sqlite3.Row) -> dict[str, Any]:
@@ -994,7 +1106,7 @@ class WorkspaceStore:
         if base_role is not None and base_role not in ASSIGNABLE_INVITE_ROLES:
             raise ValidationError("Group role must be collaborator, reviewer, or admin")
 
-        with self._lock:
+        with self._access_transaction():
             actor = self._require_member(norm_org, norm_actor)
             if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can edit team groups")
@@ -1056,6 +1168,7 @@ class WorkspaceStore:
                     norm_org,
                 ),
             )
+            self._narrow_active_leases(norm_org, group_id=clean_gid)
             self._audit(
                 norm_org,
                 norm_actor,
@@ -1063,7 +1176,6 @@ class WorkspaceStore:
                 clean_gid,
                 {"name": new_name, "base_role": new_role, "actions": new_actions, "collections": new_cols},
             )
-            self._conn.commit()
             updated = self._conn.execute("SELECT * FROM scope_groups WHERE group_id = ?", (clean_gid,)).fetchone()
         return self._serialize_scope_group(updated)
 
@@ -1072,7 +1184,7 @@ class WorkspaceStore:
         norm_actor = normalize_handle(actor_handle)
         norm_org = normalize_org_id(org_id)
         clean_gid = (group_id or "").strip()
-        with self._lock:
+        with self._access_transaction():
             actor = self._require_member(norm_org, norm_actor)
             if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can delete team groups")
@@ -1086,10 +1198,12 @@ class WorkspaceStore:
                 raise AuthorizationError("Only an organization owner can delete a live app data group")
 
             ts = self.now()
+            self._narrow_active_leases(norm_org, group_id=clean_gid, deleting_group=True)
             self._conn.execute(
                 """
                 UPDATE project_permissions
                 SET group_id = NULL,
+                    role = NULL,
                     dev_ledger_and_test_data = 0,
                     live_app_data = 0,
                     publisher = 0,
@@ -1099,13 +1213,15 @@ class WorkspaceStore:
                 """,
                 (ts, norm_org, clean_gid),
             )
-            self._conn.execute(
-                "UPDATE invites SET group_id = NULL WHERE org_id = ? AND group_id = ?",
-                (norm_org, clean_gid),
-            )
+            cancelled = self._conn.execute(
+                """UPDATE invites SET status = 'revoked', revoked_at = ?
+                   WHERE org_id = ? AND group_id = ? AND status = 'pending' RETURNING invite_id""",
+                (ts, norm_org, clean_gid),
+            ).fetchall()
+            for inv in cancelled:
+                self._audit(norm_org, norm_actor, "invite.revoked", inv["invite_id"], {"reason": "scope_group.deleted"})
             self._conn.execute("DELETE FROM scope_groups WHERE group_id = ? AND org_id = ?", (clean_gid, norm_org))
             self._audit(norm_org, norm_actor, "scope_group.deleted", clean_gid, {"name": existing["name"]})
-            self._conn.commit()
         return {"deleted": True, "group_id": clean_gid}
 
     def set_project_permissions(
@@ -1133,7 +1249,7 @@ class WorkspaceStore:
         if role is not None and role not in VALID_ROLES:
             raise ValidationError("Unsupported role")
 
-        with self._lock:
+        with self._access_transaction():
             actor = self._require_member(norm_org, norm_actor)
             actor_role = actor["base_role"]
             if ROLE_RANK[actor_role] < ROLE_RANK["admin"]:
@@ -1294,6 +1410,7 @@ class WorkspaceStore:
                     ts,
                 ),
             )
+            self._narrow_active_leases(norm_org, repo=norm_repo, handle=norm_target)
             self._audit(
                 norm_org,
                 norm_actor,
@@ -1311,7 +1428,6 @@ class WorkspaceStore:
                     "lease_ttl_seconds": new_ttl,
                 },
             )
-            self._conn.commit()
         return self.resolve_effective_access(norm_target, norm_repo, org_id=norm_org)
 
     def get_team_roster(
@@ -1326,9 +1442,12 @@ class WorkspaceStore:
         norm_org = normalize_org_id(org_id)
         norm_repo = normalize_repo(repo) if repo else None
         with self._lock:
-            self._require_member(norm_org, norm_actor)
+            actor = self._require_member(norm_org, norm_actor)
+            manages_team = actor["base_role"] in {"owner", "admin"}
             if norm_repo is not None:
                 self._require_project(norm_org, norm_repo)
+                if not self.resolve_effective_access(norm_actor, norm_repo, org_id=norm_org)["allowed"]:
+                    raise AuthorizationError("Caller has no access to this project")
                 project_list = [norm_repo]
             else:
                 project_list = [
@@ -1337,6 +1456,7 @@ class WorkspaceStore:
                         "SELECT repo FROM projects WHERE org_id = ? ORDER BY repo ASC",
                         (norm_org,),
                     ).fetchall()
+                    if manages_team or self.resolve_effective_access(norm_actor, r["repo"], org_id=norm_org)["allowed"]
                 ]
 
             groups = self.list_scope_groups(norm_actor, norm_org)
@@ -1370,7 +1490,7 @@ class WorkspaceStore:
             invites_raw = self._conn.execute(
                 "SELECT * FROM invites WHERE org_id = ? AND status = 'pending' ORDER BY created_at DESC",
                 (norm_org,),
-            ).fetchall()
+            ).fetchall() if manages_team else []
             pending_invites: list[dict[str, Any]] = []
             for inv in invites_raw:
                 repos = json.loads(inv["repos_json"])
@@ -1460,7 +1580,7 @@ class WorkspaceStore:
         norm_repos = sorted({normalize_repo(r) for r in repos})
         clean_gid = group_id.strip() if isinstance(group_id, str) and group_id.strip() else None
 
-        with self._lock:
+        with self._access_transaction():
             actor = self._require_member(norm_org, norm_actor)
             if ROLE_RANK[actor["base_role"]] < ROLE_RANK["admin"]:
                 raise AuthorizationError("Only owners or admins can invite teammates")
@@ -1608,6 +1728,7 @@ class WorkspaceStore:
                                 ts,
                             ),
                         )
+                        self._narrow_active_leases(norm_org, repo=repo, handle=member_handle)
                 status = "claimed"
             else:
                 self._conn.execute(
@@ -1658,7 +1779,6 @@ class WorkspaceStore:
                     "github_dispatched": dispatched,
                 },
             )
-            self._conn.commit()
         return {
             "invite_id": invite_id,
             "org_id": norm_org,
@@ -1711,6 +1831,7 @@ class WorkspaceStore:
         email: str | None = None,
         default_org_id: str | None = None,
         ttl_seconds: int = 86400,
+        startup_parent: str | None = None,
         github_access_token: str | None = None,
         github_scopes: str | None = None,
     ) -> dict[str, Any]:
@@ -1737,7 +1858,7 @@ class WorkspaceStore:
         expires_at = ts + ttl_seconds
 
         claimed: list[dict[str, Any]] = []
-        with self._lock:
+        with self._access_transaction():
             # Claim all pending, unrevoked invites targeting this handle or email.
             pending = self._conn.execute(
                 """
@@ -1798,6 +1919,7 @@ class WorkspaceStore:
                             ts,
                         ),
                     )
+                    self._narrow_active_leases(org_id, repo=repo, handle=norm_handle)
                 self._conn.execute(
                     "UPDATE invites SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE invite_id = ?",
                     (norm_handle, ts, inv["invite_id"]),
@@ -1815,9 +1937,9 @@ class WorkspaceStore:
                 """
                 INSERT INTO sessions (
                     session_id, token_hash, handle, email, default_org_id,
-                    github_access_token, github_scopes, created_at, expires_at
+                    github_access_token, github_scopes, created_at, expires_at, startup_parent
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -1829,9 +1951,9 @@ class WorkspaceStore:
                     clean_gh_scopes,
                     ts,
                     expires_at,
+                    startup_parent,
                 ),
             )
-            self._conn.commit()
 
         orgs = self.list_user_orgs(norm_handle)
         return {
@@ -1867,12 +1989,27 @@ class WorkspaceStore:
             has_repo_access = bool(row["github_access_token"] and _has_repo_scope(row["github_scopes"] or ""))
         return {
             "session_id": row["session_id"],
+            "expires_at": row["expires_at"],
             "handle": handle,
             "email": email,
             "default_org_id": default_org,
             "github_repo_access": has_repo_access,
             "orgs": self.list_user_orgs(handle),
         }
+
+    def github_for_startup(self, raw_token: str) -> str | None:
+        """Follow just the original sign-in for fixed startup reads. Never copy OAuth into a bridge session."""
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT source.github_access_token, source.github_scopes
+                   FROM sessions AS client JOIN sessions AS source
+                     ON source.session_id = COALESCE(client.startup_parent, client.session_id)
+                    AND source.handle = client.handle AND source.startup_parent IS NULL
+                   WHERE client.token_hash = ? AND source.revoked_at IS NULL AND client.revoked_at IS NULL
+                     AND source.expires_at > ? AND client.expires_at > ?""",
+                (hash_token(raw_token), self.now(), self.now()),
+            ).fetchone()
+            return row[0] if row and _has_repo_scope(row[1] or "") else None
 
     def get_session_github_credentials(self, raw_token: str) -> tuple[str | None, str]:
         """Return server-side `(github_access_token, github_scopes)` for an active session."""

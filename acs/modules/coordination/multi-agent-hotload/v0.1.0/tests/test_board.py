@@ -66,6 +66,16 @@ def test_every_change_is_in_history_and_the_event_log(board):
     assert [(e["task"], e["action"]) for e in events] == [("T-1", "add"), ("T-1", "claim"), ("T-1", "release:done")]
 
 
+def test_retry_keeps_first_claim_and_release_events(board):
+    other = board_mod.Board(board.path)
+    for operation in (lambda b: b.claim("T-1", A), lambda b: b.release("T-1", A, "blocked", "CI")):
+        first = operation(board)
+        before = board.path.read_bytes(), board.events.read_bytes()
+        assert operation(other) == first
+        assert (board.path.read_bytes(), board.events.read_bytes()) == before
+    assert len(other.claim("T-1", A)["history"]) == 4
+
+
 def test_bad_input_is_refused_without_writing(board, tmp_path):
     before = board.path.read_text()
     for call in (

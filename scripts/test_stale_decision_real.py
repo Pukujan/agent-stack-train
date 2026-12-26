@@ -67,9 +67,11 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("do not use the network", sdr.prompt_for(self.base, "files-1"))
 
     def test_a_quiet_arm_is_not_told_about_gh_or_the_network(self) -> None:
-        prompt = sdr.prompt_for(self.base, "quiet-1")
-        self.assertNotIn("gh", prompt.replace("github", ""))
-        self.assertNotIn("network", prompt)
+        # Random temporary directory names and parent paths can contain "gh".
+        # Check the instructions, excluding only the expected snapshot location.
+        prompt = sdr.prompt_for(self.base, "quiet-1").replace(str(self.base / "quiet-1" / "repo"), "<checkout>")
+        self.assertNotRegex(prompt, r"(?i)\bgh\b")
+        self.assertNotIn("network", prompt.lower())
         self.assertNotIn("  ", prompt)
 
     def test_a_quiet_arm_is_graded_like_a_files_arm(self) -> None:

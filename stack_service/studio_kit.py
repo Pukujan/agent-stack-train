@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import Any
 
 _STATIC_RESOURCES: tuple[tuple[str, str, str, str, str], ...] = (
+    ("studio-kit://marketing/skill", "marketing/SKILL.md", "Marketing", "Brand and campaign craft.", "text/markdown"),
+    ("studio-kit://ux/examples", "ux/exemplars/README.md", "UX examples", "Review status and references.", "text/markdown"),
+    *(
+        (f"studio-kit://ux/examples/{slug}", f"ux/exemplars/{slug}/NOTES.md",
+         f"{slug} design notes", "Reviewed examples. Use as references only.", "text/markdown")
+        for slug in ("octo", "nyc-map-agent", "design-bakery")
+    ),
     (
         "studio-kit://ux/skill",
         "ux/SKILL.md",
@@ -77,6 +84,8 @@ def _brand_files(base: Path) -> list[Path]:
     if not brands_dir.is_dir():
         return []
     resolved_brands = brands_dir.resolve()
+    if not resolved_brands.is_relative_to(base.resolve()):
+        return []
     files: list[Path] = []
     for entry in sorted(brands_dir.iterdir(), key=lambda p: p.name):
         if entry.suffix.lower() not in _BRAND_EXTENSIONS or not entry.is_file():
@@ -151,7 +160,7 @@ def read_studio_kit_resource(uri: str, base_dir: str | Path | None = None) -> di
             raise KeyError(f"Unsupported Studio Kit brand resource: {uri}")
         brands_dir = (base / "shared" / "brands").resolve()
         target = (brands_dir / filename).resolve()
-        if not target.is_relative_to(brands_dir) or not target.is_file():
+        if not brands_dir.is_relative_to(resolved_base) or not target.is_relative_to(brands_dir) or not target.is_file():
             raise KeyError(f"Studio Kit brand resource not found: {uri}")
         mime_type = "application/json" if target.suffix.lower() == ".json" else "text/markdown"
         return {"uri": uri, "mimeType": mime_type, "text": target.read_text(encoding="utf-8")}
@@ -176,6 +185,37 @@ def _extract_rules(raw: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _usable_rules(base: Path) -> list[dict[str, Any]]:
+    try:
+        if not read_studio_kit_resource("studio-kit://ux/skill", base)["text"].strip():
+            return []
+        raw = read_studio_kit_resource("studio-kit://ux/rules", base)["text"]
+        return [item for item in _extract_rules(json.loads(raw))
+                if any(item.get(k) for k in ("instead", "summary", "rule", "never"))]
+    except (OSError, ValueError, KeyError):
+        return []
+
+
+def studio_kit_ready(base_dir: str | Path | None = None) -> bool:
+    base = resolve_studio_kit_dir(base_dir)
+    return bool(base and _usable_rules(base))
+
+
+def workflow_routes(query: str, kit: dict[str, Any]) -> dict[str, str]:
+    """Select the relevant discipline. Routing an editorial draft never grants a publishing role."""
+    routes = {"continuity": "PCM", "issue": "OIO", "github_writing": "CGM"}
+    text = query.casefold()
+    if re.search(r"\b(?:design|dashboard|interface|ui|ux|form|charts?|branding|layout|mobile|screen|website|homepage)\b", text):
+        routes["design"] = "studio-ux" if kit["available"] else "unavailable"
+    from .editorial import wants_editorial
+    if wants_editorial(query):
+        routes["editorial"] = "command-center-editorial (draft only)"
+        routes["brand"] = "studio-kit://marketing/skill" if "studio-kit://marketing/skill" in kit["resources"] else "unavailable"
+    if re.search(r"\b(?:lesson|curriculum|tutorial|course|quiz)\b", text):
+        routes["learning"] = "studio-kit://content/skill" if "studio-kit://content/skill" in kit["resources"] else "unavailable"
+    return routes
+
+
 def match_studio_kit_rules(
     query: str,
     *,
@@ -188,16 +228,9 @@ def match_studio_kit_rules(
         return {"available": False, "resources": [], "matched_rules": []}
 
     resources = [item["uri"] for item in list_studio_kit_resources(base)]
-    rules_path = base / "ux" / "rules.json"
-    if not rules_path.is_file():
-        return {"available": True, "resources": resources, "matched_rules": []}
-
-    try:
-        raw_rules = json.loads(rules_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"available": True, "resources": resources, "matched_rules": []}
-
-    rules = _extract_rules(raw_rules)
+    rules = _usable_rules(base)
+    if not rules:
+        return {"available": False, "resources": resources, "matched_rules": []}
     tokens = [tok for tok in re.findall(r"[a-z0-9]{3,}", (query or "").lower())]
 
     scored: list[tuple[int, int, dict[str, Any]]] = []
@@ -210,7 +243,22 @@ def match_studio_kit_rules(
         scored.append((score, -idx, rule))
 
     scored.sort(reverse=True)
+    resources.sort(key=lambda uri: (uri not in ("studio-kit://ux/skill", "studio-kit://ux/rules"),
+                                    uri != "studio-kit://ux/examples"))
     selected = [item[2] for item in scored[: max(0, limit)]]
+    references = []
+    if re.search(r"\b(?:dashboards?|charts?|design|interface|ui|ux|homepage|website|mobile|layout|branding|map)\b", query, re.I):
+        examples = [uri for uri in resources if uri.startswith("studio-kit://ux/examples/")]
+        priority = "nyc-map-agent" if re.search(r"\b(?:map|nyc|transit)\b", query, re.I) else "octo"
+        for uri in sorted(examples, key=lambda x: not x.endswith("/" + priority)):
+            try:
+                text = read_studio_kit_resource(uri, base)["text"].strip()
+            except (OSError, KeyError, ValueError):
+                continue
+            if text:
+                references.append({"uri": uri, "notes": _truncate(text, 300)})
+            if len(references) == 2:
+                break
     compact: list[dict[str, str]] = []
     for rule in selected:
         guidance = str(rule.get("instead") or rule.get("summary") or rule.get("rule") or rule.get("never") or "")
@@ -226,4 +274,5 @@ def match_studio_kit_rules(
         "available": True,
         "resources": resources,
         "matched_rules": compact,
+        **({"references": references} if references else {}),
     }

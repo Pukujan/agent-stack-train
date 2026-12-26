@@ -110,8 +110,11 @@ def head_commit(cwd: Path | None = None) -> str:
 def redact(command: str, cwd: Path | None = None) -> str:
     """A command as it may appear on a pull request: no home folder, no working folder, no tokens."""
     text = TOKEN_RE.sub("[redacted]", command)
-    for folder, name in ((Path(cwd or Path.cwd()).resolve(), "."), (Path.home(), "~")):
-        for spelling in {str(folder), str(folder).replace("/private/", "/", 1)}:
+    for folder, name in ((Path(cwd or Path.cwd()), "."), (Path.home(), "~")):
+        # On macOS /var resolves to /private/var. Replacing the shorter suffix first leaves /private~.
+        paths = {str(folder.absolute()), str(folder.resolve())}
+        aliases = {path.removeprefix("/private") for path in paths if path.startswith("/private/")}
+        for spelling in sorted(paths | aliases, key=len, reverse=True):
             if len(spelling) > 1:
                 text = text.replace(spelling, name)
     return text

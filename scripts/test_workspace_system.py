@@ -20,13 +20,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from stack_service.key_broker import KeyBroker, scrub_secret_variants  # noqa: E402
+from stack_service.key_broker import KeyBroker  # noqa: E402
 from stack_service.mcp_server import create_http_server  # noqa: E402
 from stack_service.workspace_api import handle_workspace_http  # noqa: E402
 from stack_service.workspace_store import (  # noqa: E402
     AuthenticationError,
     AuthorizationError,
-    ValidationError,
     WorkspaceStore,
 )
 
@@ -160,6 +159,7 @@ class WorkspaceUnitAndContractTests(unittest.TestCase):
         server = create_http_server(
             "127.0.0.1",
             0,
+            allow_unverified_session=True,
             auth_token="owner-svc-token",
             workspace_store=self.store,
             key_broker=self.broker,

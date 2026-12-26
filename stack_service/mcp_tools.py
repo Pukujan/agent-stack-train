@@ -1,4 +1,4 @@
-"""The 8 high-level workflow tools for the Hosted Agent Stack MCP service.
+"""The high-level workflow tools for the Hosted Agent Stack MCP service.
 
 1. ``stack_start_task``
 2. ``stack_file_goal``
@@ -8,6 +8,7 @@
 6. ``stack_audit_health``
 7. ``stack_get_governance_and_scope``
 8. ``stack_octo_request``
+9. ``stack_coordinate_task``
 
 Stdlib-only, Python >= 3.11. Every output and error passes through
 ``redact_secrets`` so workspace keys or bearer tokens are never exposed.
@@ -34,7 +35,9 @@ from ._paths import (
     repo_root,
     validate_octo_script,
 )
-from .studio_kit import match_studio_kit_rules
+from .coordination import TOOL_DEFINITION as COORDINATION_TOOL, stack_coordinate_task
+from .project_context import READ_OK, Memory, excerpt as _truncate_text, github_context, scoped_memory
+from .studio_kit import match_studio_kit_rules, workflow_routes
 from .workspace_store import WorkspaceError, normalize_repo
 
 # Transient runner/network patterns for ``stack_explain_failure``.
@@ -104,13 +107,6 @@ def _estimate_tokens(text: str) -> int:
     return max(1, round(len(text.encode("utf-8")) / 4))
 
 
-def _truncate_text(text: str, max_chars: int) -> str:
-    clean = " ".join((text or "").split())
-    if len(clean) <= max_chars:
-        return clean
-    return clean[: max(0, max_chars - 3)].rstrip() + "..."
-
-
 def _cypher_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
@@ -142,6 +138,13 @@ def _run_gh_json(args: list[str], *, input_data: dict[str, Any] | None = None) -
         return True, {"raw": proc.stdout.strip()}, ""
 
 
+class _NoGitHubRedirect(urllib.request.HTTPRedirectHandler):
+    """Do not forward project credentials or follow a repository move outside the authorized slug."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 def _fetch_github_api_json(path: str, token: str) -> tuple[bool, Any, str]:
     """Fetch JSON from GitHub REST API using a caller's token (never logged)."""
     clean_path = path.lstrip("/")
@@ -155,13 +158,16 @@ def _fetch_github_api_json(path: str, token: str) -> tuple[bool, Any, str]:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read().decode("utf-8")
-            return True, json.loads(raw) if raw.strip() else {}, ""
+        with urllib.request.build_opener(_NoGitHubRedirect()).open(req, timeout=5) as resp:
+            limit = 320 * 1024
+            raw = resp.read(limit + 1)
+            if len(raw) > limit:
+                return False, None, "GitHub response too large"
+            return True, json.loads(raw), ""
     except urllib.error.HTTPError as exc:
-        return False, None, redact_secrets(f"GitHub API returned {exc.code}", (token,))
-    except Exception as exc:
-        return False, None, redact_secrets(f"GitHub request failed: {exc}", (token,))
+        return False, None, f"GitHub API returned {exc.code}"
+    except (OSError, ValueError):
+        return False, None, "GitHub request failed"
 
 
 def _resolve_octo_client(
@@ -184,19 +190,15 @@ def _resolve_octo_client(
             return None, None, "Octo token did not advertise a workspaceId"
         return octo_client, ws_id, None
 
+    override_key = (octo_key_override or "").strip()
+    if not allow_server_octo and not override_key:
+        return None, None, "Per-project Octo ledger locked"
+
     root = repo_root()
     mod = load_module("validate_octo_live", validate_octo_script(root))
-
-    override_key = (octo_key_override or "").strip()
     if override_key:
         base = os.environ.get("OCTO_URL") or mod.DEFAULT_BASE
         client = mod.OctoClient(override_key, base=base, timeout=12)
-    elif not allow_server_octo:
-        return (
-            None,
-            None,
-            "Per-project Octo ledger locked: add the project's OCTO_WS_KEY from the owner to .env",
-        )
     else:
         try:
             base, key = mod.load_env_config(env_file)
@@ -234,6 +236,75 @@ def _emit_phoenix_trace(client: Any, ws_id: str, span_name: str, attrs: dict[str
         return False
 
 
+def _is_session(access: dict[str, Any]) -> bool:
+    return bool(access.get("workspace_session") or (access.get("github_user") and access.get("_workspace_store")))
+
+
+def _request_repo(args: dict[str, Any], access: dict[str, Any]) -> str:
+    """A header-bound caller cannot change projects through the tool arguments."""
+    bound = access.get("github_repo")
+    try:
+        repo = normalize_repo(args.get("repo") or bound or "")
+        if len(repo) > 160:
+            raise ValueError("Repository slug is too long")
+        if bound and normalize_repo(bound) != repo:
+            raise PermissionError("Repository differs from the authorized GitHub project")
+        return repo
+    except WorkspaceError as exc:
+        raise ValueError(str(exc)) from None
+
+
+def _fit_startup_budget(result: dict[str, Any], max_tokens: int) -> None:
+    """Trim long text before dropping the last result. Include envelope fields in the estimate."""
+    result.update(max_tokens=max_tokens, estimated_tokens=max_tokens, within_budget=True, trace_sent=False)
+    kit = result["studio_kit"]
+    while len(json.dumps(result).encode("utf-8")) > max_tokens * 4:
+        editorial = result.get("editorial", {})
+        longest = max(("facts", "sources", "guidance"), key=lambda k: len(editorial.get(k, [])))
+        if "routes" in result and max_tokens < 500:
+            result.pop("routes")
+        elif len(editorial.get(longest, [])) > 1:
+            editorial[longest].pop()
+        elif len(kit.get("references", [])) > 1:
+            kit["references"].pop()
+        elif len(kit["resources"]) > 1:
+            kit["resources"].pop()
+        elif len(result["affected_tasks"]) > 1:
+            result["affected_tasks"].pop()
+        elif len(result["decisions"]) > 1:
+            result["decisions"].pop()
+        elif len(kit["matched_rules"]) > 1:
+            kit["matched_rules"].pop()
+        elif result["issue"] and len(result["issue"]["body_excerpt"]) > 100:
+            result["issue"]["body_excerpt"] = _truncate_text(result["issue"]["body_excerpt"], 100)
+        elif len(result["pcm_current"] or "") > 140:
+            result["pcm_current"] = _truncate_text(result["pcm_current"], 140)
+        elif len(result["project_goal"] or "") > 140:
+            result["project_goal"] = _truncate_text(result["project_goal"], 140)
+        elif result["decisions"] and len(result["decisions"][0]["excerpt"]) > 90:
+            result["decisions"][0]["excerpt"] = _truncate_text(result["decisions"][0]["excerpt"], 90)
+        elif kit["resources"]:
+            kit["resources"].pop()
+        elif kit.get("references"):
+            kit["references"].pop()
+        elif kit["matched_rules"]:
+            kit["matched_rules"].pop()
+        elif result["issue"] and (result["issue"]["labels"] or result["issue"]["body_excerpt"]):
+            result["issue"].update(labels=[], body_excerpt="")
+        elif result["decisions"] and result["decisions"][0]["excerpt"]:
+            result["decisions"][0]["excerpt"] = ""
+        elif result["affected_tasks"]:
+            result["affected_tasks"].pop()
+        elif result["decisions"]:
+            result["decisions"].pop()
+        elif "editorial" in result:
+            result.pop("editorial")
+        else:
+            break
+    result["estimated_tokens"] = _estimate_tokens(json.dumps(result))
+    result["within_budget"] = result["estimated_tokens"] <= max_tokens
+
+
 def stack_start_task(
     args: dict[str, Any],
     *,
@@ -241,205 +312,130 @@ def stack_start_task(
     gh_runner: Callable[..., tuple[bool, Any, str]] | None = None,
     access: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return a compact (<1,200-token) context pack for starting a task."""
-    repo = str(args.get("repo") or "").strip()
-    if not repo:
-        raise ValueError("`repo` (owner/name) is required")
+    """Return compact GitHub and development-memory context under the caller's live project scope."""
+    ctx = access or {}
+    repo = _request_repo(args, ctx)
+    session = _is_session(ctx)
+    role = str(ctx.get("role") or "owner")
+    publish_unlocked = bool(ctx.get("publish_unlocked", role in {"owner", "local"}))
+    if session:
+        handle, _, broker, repo, live = _resolve_access_for_repo(args, ctx)
+        role = live["role"]
+        publish_unlocked = live["permissions"]["publisher"]
 
-    access_ctx = access if isinstance(access, dict) else {}
-    role = str(access_ctx.get("role") or "owner")
-    octo_key_override = str(access_ctx.get("octo_key") or "").strip() or None
-    allow_server_octo = bool(access_ctx.get("allow_server_octo", True))
-    github_token = str(access_ctx.get("github_token") or "").strip() or None
-    publish_unlocked = bool(access_ctx.get("publish_unlocked", role in {"owner", "local"}))
-    studio_kit_dir = access_ctx.get("studio_kit_dir")
-
-    issue_number_raw = args.get("issue_number")
-    issue_number = int(issue_number_raw) if issue_number_raw is not None else None
-    query = str(args.get("query") or "").strip()
-    collection = str(args.get("collection") or "dev_memory").strip() or "dev_memory"
-    graph_namespace = str(args.get("graph_namespace") or "dev_decisions").strip() or "dev_decisions"
+    issue_number = args.get("issue_number")
+    if issue_number is not None and (type(issue_number) is not int or not 1 <= issue_number <= 2**31 - 1):
+        raise ValueError("Issue number must be a positive integer")
+    collection = str(args.get("collection") or "").strip()
+    namespace = str(args.get("graph_namespace") or "").strip()
     max_tokens = max(200, min(4000, int(args.get("max_tokens") or 1200)))
-    harness = str(args.get("harness") or "").strip()
-
+    github_token = str(ctx.get("github_token") or "").strip()
+    octo_key = str(ctx.get("octo_key") or "").strip()
+    hints = (github_token, octo_key)
     warnings: list[str] = []
-    issue_summary: dict[str, Any] | None = None
-    github_connected = False
-    run_gh = gh_runner or _run_gh_json
 
-    if issue_number is not None:
-        if gh_runner is None and github_token:
-            ok, data, err = _fetch_github_api_json(f"repos/{repo}/issues/{issue_number}", github_token)
-        else:
-            ok, data, err = run_gh(["api", f"repos/{repo}/issues/{issue_number}"])
-        if ok and isinstance(data, dict):
-            github_connected = True
-            labels = [
-                str(lb.get("name"))
-                for lb in (data.get("labels") or [])
-                if isinstance(lb, dict) and lb.get("name")
-            ]
-            issue_summary = {
-                "number": issue_number,
-                "title": str(data.get("title") or ""),
-                "state": str(data.get("state") or ""),
-                "labels": labels,
-                "url": str(data.get("html_url") or ""),
-                "body_excerpt": _truncate_text(str(data.get("body") or ""), 900),
-            }
-            if not query:
-                query = f"{issue_summary['title']} {issue_summary['body_excerpt'][:240]}".strip()
-        else:
-            warnings.append(f"GitHub issue lookup skipped: {err}")
+    # Never let a hosted caller fall through to the server's ambient gh credentials.
+    fetch = None
+    if github_token:
+        fetch = lambda path: _fetch_github_api_json(path, github_token)
+    elif not session and (gh_runner is not None or access is None or role == "local"):
+        fetch = lambda path: (gh_runner or _run_gh_json)(["api", path])
+    revision = str(args.get("revision") or "").strip()
+    github = github_context(repo, issue_number, fetch, include_files=bool(github_token), revision=revision,
+                            redact=lambda text: redact_secrets(text, hints))
+    if revision:
+        github["context_revision"] = revision
+    statuses = github["source_status"]
+    if issue_number is not None and statuses["issue"] != "ok":
+        warnings.append(f"GitHub issue lookup skipped ({statuses['issue']})")
 
-    if not query:
-        query = f"active decisions and constraints for {repo}"
-
-    client, ws_id, octo_note = _resolve_octo_client(
-        octo_client,
-        octo_key_override=octo_key_override,
-        allow_server_octo=allow_server_octo,
+    query = str(args.get("query") or "").strip()
+    memory_query = redact_secrets(query[:1200], hints) if query else (
+        f"decisions for {repo}" + (f" issue {issue_number}" if issue_number else "")
     )
-    decisions: list[dict[str, Any]] = []
-    affected_tasks: list[dict[str, Any]] = []
-    octo_connected = False
-    trace_sent = False
-    secret_hint = tuple(s for s in (getattr(client, "key", ""), octo_key_override or "", github_token or "") if s)
+    if session and not github_token:
+        statuses["github_auth"] = "reconnect_required"
+        warnings.append("GitHub context unavailable. A current GitHub sign-in linked to this coding app is required.")
+    issue = github["issue"]
+    if not query and issue:
+        query = f"{issue['title']} {issue['body_excerpt'][:240]}".strip()
+    query = redact_secrets(query[:1200] or f"active decisions and constraints for {repo}", hints)
+    client = ws_id = None
+    if session:
+        memory = scoped_memory(handle, broker, repo, live, memory_query, collection=collection, namespace=namespace)
+        if memory.decisions_status == "denied":
+            warnings.append("Per-project Octo ledger locked by the current project scope")
+        elif memory.decisions_status == "unconfigured":
+            warnings.append("No Octo development binding for this project")
+    else:
+        memory = Memory(collection or "dev_memory", namespace or "dev_decisions")
+        allow_server_octo = bool(ctx.get("allow_server_octo", role in {"local", "owner"}))
+        client, ws_id, note = _resolve_octo_client(
+            octo_client, octo_key_override=octo_key or None, allow_server_octo=allow_server_octo,
+        )
+        if client is not None and ws_id:
+            def post(path: str, body: dict[str, Any]) -> tuple[int, Any]:
+                reply = client.request("POST", path, body=body)
+                return reply.status, reply.data
 
-    if client is not None and ws_id:
-        octo_connected = True
-        try:
-            q_res = client.request(
-                "POST",
-                "/rag/query",
-                body={
-                    "workspaceId": ws_id,
-                    "query": query,
-                    "filter": {"collection": collection},
-                    "limit": 5,
-                },
-            )
-            if q_res.status == 200 and isinstance(q_res.data, dict):
-                for match in q_res.data.get("matches") or []:
-                    if not isinstance(match, dict):
-                        continue
-                    meta = match.get("metadata") if isinstance(match.get("metadata"), dict) else {}
-                    snippet = str(match.get("text") or match.get("snippet") or "")
-                    decisions.append(
-                        {
-                            "document_id": str(match.get("documentId") or match.get("id") or ""),
-                            "title": str(match.get("title") or meta.get("title") or ""),
-                            "score": match.get("score"),
-                            "excerpt": _truncate_text(snippet, 320),
-                        }
-                    )
-            else:
-                warnings.append(f"Octo dev_memory query unavailable ({q_res.status})")
-        except Exception as exc:
-            warnings.append(f"Octo dev_memory query skipped: {redact_secrets(str(exc), secret_hint)}")
+            memory.read(repo, query, ws_id, post)
+        else:
+            state = "denied" if not allow_server_octo and not octo_key else "unavailable"
+            memory.decisions_status = memory.graph_status = state
+            if note:
+                warnings.append(f"Octo memory offline: {note}")
 
-        try:
-            g_res = client.request(
-                "POST",
-                "/graph/query",
-                body={
-                    "workspaceId": ws_id,
-                    "namespace": graph_namespace,
-                    "language": "cypher",
-                    "query": (
-                        "MATCH (d:Decision)-[:AFFECTS]->(t:OpenTask) "
-                        "RETURN d.key AS decisionKey, d.title AS decisionTitle, "
-                        "t.key AS taskKey, t.title AS taskTitle LIMIT 10"
-                    ),
-                },
-            )
-            if g_res.status == 200 and isinstance(g_res.data, dict):
-                for row in g_res.data.get("rows") or []:
-                    if isinstance(row, dict):
-                        affected_tasks.append(
-                            {
-                                "decision_key": str(row.get("decisionKey") or row.get("d.key") or ""),
-                                "decision_title": str(row.get("decisionTitle") or row.get("d.title") or ""),
-                                "task_key": str(row.get("taskKey") or row.get("t.key") or ""),
-                                "task_title": str(row.get("taskTitle") or row.get("t.title") or ""),
-                            }
-                        )
-            else:
-                warnings.append(f"Octo dependency graph lookup returned {g_res.status} in namespace '{graph_namespace}'")
-        except Exception as exc:
-            warnings.append(f"Octo dependency graph lookup skipped: {redact_secrets(str(exc), secret_hint)}")
-    elif octo_note:
-        warnings.append(f"Octo memory offline: {octo_note}")
-
-    studio_kit = match_studio_kit_rules(query, base_dir=studio_kit_dir)
-
-    result: dict[str, Any] = {
+    statuses.update(decisions=memory.decisions_status, affected_tasks=memory.graph_status)
+    if (session or ws_id) and memory.decisions_status == "unavailable":
+        warnings.append(f"Octo {memory.collection or 'memory'} query skipped (unavailable)")
+    if (session or ws_id) and memory.graph_status == "unavailable":
+        warnings.append("Octo dependency graph unavailable")
+    studio_kit = match_studio_kit_rules(query, base_dir=ctx.get("studio_kit_dir"))
+    routes = workflow_routes(query, studio_kit)
+    from .editorial import editorial_context
+    editorial = editorial_context(repo, query, live=live if session else None)
+    if editorial is not None:
+        statuses["editorial"] = editorial["status"]
+        if editorial["status"] not in READ_OK:
+            warnings.append("Editorial sources unavailable. Do not invent project facts or publish.")
+    if routes.get("design") == "unavailable":
+        warnings.append("Studio UX guide or rules unavailable. No brand verification.")
+    ledger_unlocked = memory.decisions_status in READ_OK if session else memory.connected
+    result = {
         "repo": repo,
-        "issue": issue_summary,
-        "collection": collection,
-        "graph_namespace": graph_namespace,
-        "decisions": decisions,
-        "affected_tasks": affected_tasks,
+        **github,
+        "collection": memory.collection,
+        "graph_namespace": memory.namespace,
+        "decisions": memory.decisions,
+        "affected_tasks": memory.affected_tasks,
         "studio_kit": studio_kit,
+        "routes": routes,
+        **({"editorial": editorial} if editorial is not None else {}),
         "harness_access": {
             "role": role,
             "acs": "unlocked",
             "studio_kit": "unlocked" if studio_kit["available"] else "unavailable",
-            "octo_ledger": (
-                "unlocked"
-                if octo_connected
-                else "locked (add project OCTO_WS_KEY from owner to .env)"
-            ),
-            "publishing": (
-                "unlocked"
-                if publish_unlocked
-                else "locked (separate per-project publisher token required)"
-            ),
+            "octo_ledger": "unlocked" if ledger_unlocked else f"locked ({memory.decisions_status})",
+            "publishing": "unlocked" if publish_unlocked else "locked (separate per-project publisher token required)",
         },
-        "octo_connected": octo_connected,
-        "github_connected": github_connected,
+        "octo_connected": memory.connected,
         "warnings": warnings,
     }
-
-    # Deterministically trim to stay within ``max_tokens``.
-    max_bytes = max_tokens * 4
-    while len(json.dumps(result).encode("utf-8")) > max_bytes:
-        if result["studio_kit"]["matched_rules"]:
-            result["studio_kit"]["matched_rules"].pop()
-        elif len(result["studio_kit"]["resources"]) > 1:
-            result["studio_kit"]["resources"].pop()
-        elif len(result["decisions"]) > 1:
-            result["decisions"].pop()
-        elif len(result["affected_tasks"]) > 1:
-            result["affected_tasks"].pop()
-        elif result["issue"] and len(result["issue"].get("body_excerpt", "")) > 160:
-            result["issue"]["body_excerpt"] = _truncate_text(result["issue"]["body_excerpt"], 150)
-        elif result["decisions"] and len(result["decisions"][0].get("excerpt", "")) > 100:
-            result["decisions"][0]["excerpt"] = _truncate_text(result["decisions"][0]["excerpt"], 90)
-        else:
-            break
-
-    est_tokens = _estimate_tokens(json.dumps(result))
-    result["estimated_tokens"] = est_tokens
-    result["max_tokens"] = max_tokens
-    result["within_budget"] = est_tokens <= max_tokens
+    result = redact_secrets(result, (*hints, getattr(client, "key", "")))
+    _fit_startup_budget(result, max_tokens)
 
     if client is not None and ws_id:
-        trace_sent = _emit_phoenix_trace(
-            client,
-            ws_id,
-            "stack_start_task",
+        result["trace_sent"] = _emit_phoenix_trace(
+            client, ws_id, "stack_start_task",
             {
                 "repo": repo,
-                "harness": harness or "unspecified",
-                "estimated_tokens": est_tokens,
+                "harness": str(args.get("harness") or "unspecified"),
+                "estimated_tokens": result["estimated_tokens"],
                 "within_budget": result["within_budget"],
                 "decision_hits": len(result["decisions"]),
             },
         )
-    result["trace_sent"] = trace_sent
-    secret_hint = tuple(s for s in (getattr(client, "key", ""), octo_key_override or "", github_token or "") if s)
-    return redact_secrets(result, secret_hint)
+    return result
 
 
 def stack_file_goal(
@@ -450,7 +446,12 @@ def stack_file_goal(
     access: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Plan or file a parent goal issue, linked child sub-issues, and milestone."""
-    repo = str(args.get("repo") or "").strip()
+    ctx = access or {}
+    repo = _request_repo(args, ctx)
+    session = _is_session(ctx)
+    preview_only = session or ctx.get("role") not in {None, "local", "owner"}
+    if session:
+        _resolve_access_for_repo(args, ctx)
     goal_title = str(args.get("goal_title") or "").strip()
     goal_body = str(args.get("goal_body") or "").strip()
     raw_subs = args.get("sub_issues") or []
@@ -459,8 +460,8 @@ def stack_file_goal(
     mirror_to_octo = bool(args.get("mirror_to_octo", False))
     collection = str(args.get("collection") or "dev_memory").strip() or "dev_memory"
 
-    if not repo:
-        raise ValueError("`repo` (owner/name) is required")
+    if preview_only and apply:
+        raise PermissionError("Filing goals and mirroring them to Octo are unavailable for this session")
     if not goal_title or not goal_body:
         raise ValueError("Both `goal_title` and `goal_body` are required")
     if not isinstance(raw_subs, list):
@@ -493,7 +494,7 @@ def stack_file_goal(
             "plain_summary": (
                 f"Ready to file goal '{goal_title}' with {len(sub_issues)} linked sub-issue(s) in {repo}"
                 + (f" under milestone '{milestone}'." if milestone else ".")
-                + " Re-run with apply=true to create them on GitHub."
+                + (" Preview only for this session." if preview_only else " Re-run with apply=true to create them on GitHub.")
             ),
         }
 
@@ -846,8 +847,39 @@ def stack_record_decision(
 
     access_ctx = access if isinstance(access, dict) else {}
     octo_key_override = str(access_ctx.get("octo_key") or "").strip() or None
-    allow_server_octo = bool(access_ctx.get("allow_server_octo", True))
+    allow_server_octo = bool(access_ctx.get("allow_server_octo", access_ctx.get("role") in {None, "local", "owner"}))
     github_token = str(access_ctx.get("github_token") or "").strip() or None
+
+    if _is_session(access_ctx):
+        handle, _, broker, repo, live = _resolve_access_for_repo(args, access_ctx)
+        if apply:
+            if (args.get("apply") is not True or affected_tasks or supersedes_key or not args.get("issue_number")
+                    or not re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", decision_key)
+                    or not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/commit/[a-f0-9]{{40}}", github_url, re.I)):
+                raise PermissionError("Session writes require a claimed issue and a same-project source commit. Graph edits are separate.")
+            from .decision_note import save_note
+            return save_note(args, access_ctx, handle, broker, repo, live, plan, decision_key)
+        hints = (octo_key_override or "", github_token or "")
+        memory = scoped_memory(
+            handle, broker, repo, live, redact_secrets(f"{title} {summary}", hints),
+            collection=str(args.get("collection") or "").strip(),
+            namespace=str(args.get("namespace") or "").strip(),
+            graph=False, read=check_supersedes and not supersedes_key,
+        )
+        plan.update(collection=memory.collection, namespace=memory.namespace)
+        candidates = [
+            {k: m[k] for k in ("document_id", "title", "score")}
+            for m in memory.decisions if m["title"] != f"decision/{decision_key}"
+        ][:3]
+        return redact_secrets({
+            "applied": False,
+            "mode": "dry_run",
+            "repo": repo,
+            "plan": plan,
+            "possible_superseded_decisions": candidates,
+            "source_status": {"decisions": memory.decisions_status},
+            "plain_summary": f"Preview of decision '{decision_key}'. A current issue claim and source commit are required to save a project note.",
+        }, hints)
 
     def _find_possible_superseded(resolved_client: Any, resolved_ws: str) -> list[dict[str, Any]]:
         if supersedes_key or not check_supersedes or resolved_client is None or not resolved_ws:
@@ -1033,14 +1065,7 @@ def _resolve_access_for_repo(
     args: dict[str, Any],
     access: dict[str, Any] | None,
 ) -> tuple[str, Any, Any, str, dict[str, Any]]:
-    raw_repo = str(args.get("repo") or (access or {}).get("github_repo") or "").strip()
-    if not raw_repo:
-        raise ValueError("`repo` is required in owner/name format")
-    try:
-        norm_repo = normalize_repo(raw_repo)
-    except WorkspaceError as exc:
-        raise ValueError(str(exc)) from None
-
+    norm_repo = _request_repo(args, access or {})
     handle = str((access or {}).get("github_user") or "").strip()
     store = (access or {}).get("_workspace_store")
     broker = (access or {}).get("_key_broker")
@@ -1175,16 +1200,17 @@ def stack_octo_request(
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "stack_start_task",
-        "description": "Build a compact (<1,200-token) task context pack from GitHub issues, Octo meaning search, and 1-hop dependency links.",
+        "description": "Read the project goal, current checkpoint, optional GitHub issue, and scoped Octo decisions and dependencies. Reports each source's availability.",
         "inputSchema": {
             "type": "object",
             "required": ["repo"],
             "properties": {
                 "repo": {"type": "string", "description": "GitHub repository in owner/name format"},
-                "issue_number": {"type": "integer", "description": "Optional GitHub issue number"},
+                "issue_number": {"type": "integer", "minimum": 1, "description": "Optional GitHub issue number"},
+                "revision": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "Pushed worktree commit for draft project context. Approval is independent."},
                 "query": {"type": "string", "description": "Meaning search query when no issue number is given"},
-                "collection": {"type": "string", "default": "dev_memory"},
-                "graph_namespace": {"type": "string", "default": "dev_decisions"},
+                "collection": {"type": "string", "description": "Defaults to the permitted development collection"},
+                "graph_namespace": {"type": "string", "description": "Defaults to the permitted decision namespace"},
                 "max_tokens": {"type": "integer", "default": 1200},
                 "harness": {"type": "string", "description": "Caller tool name for telemetry"},
             },
@@ -1192,7 +1218,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "stack_file_goal",
-        "description": "Plan or file a parent goal issue with natively linked child sub-issues, milestone, and optional Octo mirror.",
+        "description": "Plan or file a parent goal issue with linked children and an optional Octo mirror. ACS sessions can preview only.",
         "inputSchema": {
             "type": "object",
             "required": ["repo", "goal_title", "goal_body"],
@@ -1256,12 +1282,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "stack_record_decision",
-        "description": "Plan or persist a development decision in Octo dev_memory and its non-ledger dependency graph.",
+        "description": "Check earlier decisions. Scoped sessions can save a pending development note tied to the active issue claim and source commit.",
         "inputSchema": {
             "type": "object",
             "required": ["decision_key", "title", "summary"],
             "properties": {
+                "repo": {"type": "string", "description": "GitHub owner/name. Required for ACS sessions without a bound repository."},
                 "decision_key": {"type": "string"},
+                "issue_number": {"type": "integer", "minimum": 1},
+                "expected_revision": {"type": "integer", "minimum": 1},
                 "title": {"type": "string"},
                 "summary": {"type": "string"},
                 "github_url": {"type": "string"},
@@ -1274,8 +1303,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "properties": {"key": {"type": "string"}, "title": {"type": "string"}},
                     },
                 },
-                "collection": {"type": "string", "default": "dev_memory"},
-                "namespace": {"type": "string", "default": "dev_decisions"},
+                "collection": {"type": "string", "description": "Defaults to the permitted development collection"},
+                "namespace": {"type": "string", "description": "Defaults to the permitted decision namespace"},
                 "check_supersedes": {"type": "boolean", "default": True},
                 "apply": {"type": "boolean", "default": False},
             },
@@ -1322,6 +1351,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    COORDINATION_TOOL,
 ]
 
 TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -1333,4 +1363,5 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "stack_audit_health": stack_audit_health,
     "stack_get_governance_and_scope": stack_get_governance_and_scope,
     "stack_octo_request": stack_octo_request,
+    "stack_coordinate_task": stack_coordinate_task,
 }

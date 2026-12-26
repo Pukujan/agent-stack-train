@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -95,9 +96,9 @@ class _FakeOctoClient:
 
 
 class StackServiceTests(unittest.TestCase):
-    def test_exact_eight_tool_cap_enforced(self) -> None:
+    def test_exact_nine_tool_contract(self) -> None:
         names = tuple(t["name"] for t in TOOL_DEFINITIONS)
-        self.assertEqual(len(TOOL_DEFINITIONS), 8)
+        self.assertEqual(len(TOOL_DEFINITIONS), 9)
         self.assertEqual(names, TOOL_NAMES)
 
     def test_start_task_enforces_collection_budget_and_redaction(self) -> None:
@@ -306,7 +307,7 @@ class StackServiceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in lines], [1, 2, 3])
-        self.assertEqual(len(lines[1]["result"]["tools"]), 8)
+        self.assertEqual(len(lines[1]["result"]["tools"]), len(TOOL_NAMES))
         self.assertFalse(lines[2]["result"]["isError"])
 
     def test_http_transport_auth_health_and_tool_call(self) -> None:
@@ -318,7 +319,7 @@ class StackServiceTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 health = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(health["tools"], 8)
+                self.assertEqual(health["tools"], len(TOOL_NAMES))
 
             unauth_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/mcp",
@@ -342,7 +343,7 @@ class StackServiceTests(unittest.TestCase):
             with urllib.request.urlopen(auth_req, timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 rpc = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(len(rpc["result"]["tools"]), 8)
+                self.assertEqual(len(rpc["result"]["tools"]), len(TOOL_NAMES))
         finally:
             server.shutdown()
             server.server_close()
@@ -453,7 +454,9 @@ class StackServiceTests(unittest.TestCase):
             self.assertTrue(out["harness_access"]["octo_ledger"].startswith("locked"))
             self.assertTrue(out["harness_access"]["publishing"].startswith("locked"))
 
-    def test_http_collaborator_auto_connect_and_pillar_isolation(self) -> None:
+    @patch("stack_service.mcp_tools._fetch_github_api_json", return_value=(False, None, "offline"))
+    @patch("stack_service.mcp_tools._resolve_octo_client", return_value=(None, None, "offline"))
+    def test_http_collaborator_auto_connect_and_pillar_isolation(self, _octo, _github) -> None:
         def fake_gh_verify(token: str, repo: str, owners: frozenset[str]) -> tuple[bool, str | None]:
             owner = repo.split("/", 1)[0].lower()
             if owner not in owners:

@@ -35,12 +35,20 @@ from .workspace_store import (
     WorkspaceError,
     WorkspaceStore,
     hash_token,
+    intersect_collection_patterns,
     normalize_handle,
     normalize_org_id,
     normalize_repo,
+    pattern_covers,
 )
 
 VALID_BROKER_ACTIONS = frozenset({"read", "write", "edit", "delete"})
+DECISION_CONTEXT_QUERY = (
+    "MATCH (d:Decision)-[:AFFECTS]->(t:OpenTask) "
+    "RETURN d.key AS decisionKey, d.title AS decisionTitle, d.status AS decisionStatus, "
+    "d.repo AS decisionRepo, t.key AS taskKey, t.title AS taskTitle, "
+    "t.status AS taskStatus, t.repo AS taskRepo LIMIT 10"
+)
 _COLLECTION_PATTERN_RE = re.compile(r"^(?:\*|[a-z0-9][a-z0-9_.-]{0,62}\*?)$")
 _COLLECTION_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 _UNSCOPED_DOC_ID_RE = re.compile(r"^/(?:api/)?rag/documents/([^/?#]+)")
@@ -130,17 +138,9 @@ def normalize_collection_patterns(
     return sorted(set(cleaned))
 
 
-def _pattern_covers(parent: str, child: str) -> bool:
-    if parent == "*" or parent == child:
-        return True
-    if parent.endswith("*"):
-        return child.startswith(parent[:-1])
-    return False
-
-
 def collection_pattern_covers(parent_patterns: Sequence[str], child_patterns: Sequence[str]) -> bool:
     """Return True iff every child pattern is wholly covered by at least one parent pattern."""
-    return all(any(_pattern_covers(p, c) for p in parent_patterns) for c in child_patterns)
+    return all(any(pattern_covers(p, c) for p in parent_patterns) for c in child_patterns)
 
 
 def collection_matches(target: str, allowed_patterns: Sequence[str]) -> bool:
@@ -148,26 +148,7 @@ def collection_matches(target: str, allowed_patterns: Sequence[str]) -> bool:
     clean = (target or "").strip().lower()
     if not clean or not _COLLECTION_VALUE_RE.match(clean):
         return False
-    return any(_pattern_covers(p, clean) for p in allowed_patterns)
-
-
-def _intersect_collection_patterns(binding_cols: Sequence[str], member_cols: Sequence[str]) -> list[str]:
-    """Return the narrowest collection patterns simultaneously covered by both binding and member/group."""
-    if list(binding_cols) == ["*"]:
-        return list(member_cols)
-    if list(member_cols) == ["*"]:
-        return list(binding_cols)
-    overlap: list[str] = []
-    for mc in member_cols:
-        if any(_pattern_covers(bc, mc) for bc in binding_cols):
-            overlap.append(mc)
-    for bc in binding_cols:
-        if any(_pattern_covers(mc, bc) for mc in member_cols):
-            overlap.append(bc)
-    deduped = sorted(set(overlap))
-    if not deduped:
-        raise AuthorizationError("Teammate group collections do not overlap project key scopes")
-    return deduped
+    return any(pattern_covers(p, clean) for p in allowed_patterns)
 
 
 def _append_collection_values(raw: Any, out: list[str]) -> None:
@@ -227,7 +208,7 @@ def _extract_request_collections(payload: dict[str, Any]) -> tuple[list[str], bo
                     _append_collection_values(item.get(key), item_cols)
                 if item_cols:
                     found.extend(item_cols)
-                elif not body_default and not found:
+                elif not body_default:
                     has_unscoped_batch_item = True
 
     deduped = list(dict.fromkeys(found))
@@ -235,6 +216,84 @@ def _extract_request_collections(payload: dict[str, Any]) -> tuple[list[str], bo
         if "*" in col or not _COLLECTION_VALUE_RE.match(col):
             raise ValidationError(f"Invalid runtime collection or namespace target: {col}")
     return deduped, is_unscoped_id_path, has_unscoped_batch_item
+
+
+def _prepare_upstream_request(
+    payload: dict[str, Any], action: str, targets: list[str], *, scoped: bool
+) -> dict[str, Any]:
+    """Authorize the actual wire method and place the scope where Octo applies it."""
+    request = dict(payload)
+    path = str(payload.get("path") or "/capabilities").strip()
+    split = urllib.parse.urlsplit(path)
+    if (split.scheme or split.netloc or split.fragment or not path.startswith("/")
+            or any(token in split.path for token in ("%", "..", "\\", "//"))):
+        raise ValidationError("Invalid upstream path")
+    route = split.path.rstrip("/")
+    if route.startswith("/api/"):
+        route = route[4:]
+    body = request.get("body")
+    if body is not None and not isinstance(body, dict):
+        raise ValidationError("Upstream request bodies must be JSON objects")
+    method = str(payload.get("method") or "").strip().upper()
+    query = route in {"/rag/query", "/rag/search"}
+    documents = route == "/rag/documents"
+    if action == "read":
+        # Older callers sent a list filter as a JSON body. Never turn a
+        # document listing into a POST (which would insert a document).
+        if documents and body is not None and set(body) == {"collection"}:
+            request["collection"] = body["collection"]
+            request.pop("body")
+            body = None
+        method = method or ("POST" if body is not None else "GET")
+        if method in {"GET", "HEAD"}:
+            if body is not None:
+                raise AuthorizationError("Read requests cannot carry a body on this route")
+        elif method != "POST" or not (query or route == "/graph/query"):
+            raise AuthorizationError("Read access does not allow this method and path")
+    else:
+        methods = {"write": ("POST",), "edit": ("PATCH", "PUT", "POST"), "delete": ("DELETE",)}
+        method = method or ("POST" if action == "edit" and documents else methods[action][0])
+        if method not in methods[action]:
+            raise AuthorizationError("Method does not match requested action")
+    request["method"] = method
+    if route in _METADATA_SAFE_PATHS and (action == "read" or "path" in payload):
+        if action != "read":
+            raise AuthorizationError("Workspace metadata is read-only")
+        return request
+    if route == "/graph/query":
+        if (method != "POST" or not body or body.get("language") != "cypher"
+                or body.get("query") != DECISION_CONTEXT_QUERY
+                or set(body) - {"workspaceId", "namespace", "language", "query"}
+                or not isinstance(body.get("namespace"), str) or not body["namespace"].strip()):
+            raise AuthorizationError("Only the read-only decision context query is available")
+        return request
+    if scoped and not (query or documents):
+        raise AuthorizationError("This endpoint cannot enforce collection-scoped access")
+    if not (query or documents):
+        return request
+
+    # A label on the broker envelope alone has no effect on an Octo query.
+    # Bind one concrete target to the forwarded filter, document or URL.
+    if scoped and len(targets) != 1:
+        raise AuthorizationError("Specify one collection per scoped request")
+    if len(targets) != 1:
+        return request
+    collection = targets[0]
+    if method in {"GET", "HEAD", "DELETE"}:
+        if body is not None:
+            raise AuthorizationError("Specify the collection in the URL for this request")
+        params = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
+        params = [(k, v) for k, v in params if k != "collection"]
+        request["path"] = split.path + "?" + urllib.parse.urlencode([*params, ("collection", collection)])
+    elif query:
+        filters = (body or {}).get("filter", {})
+        if not isinstance(filters, dict):
+            raise ValidationError("Query filter must be a JSON object")
+        request["body"] = {**(body or {}), "filter": {**filters, "collection": collection}}
+    else:
+        request["body"] = {**(body or {}), "collection": collection}
+    return request
+
 
 _ENV_SECRET_NAMES = (
     "OCTO_SANDBOX_WS_KEY",
@@ -335,33 +394,8 @@ def _default_upstream_executor(
     if octo_base.endswith("/api") and path.startswith("/api/"):
         path = path[len("/api") :]
 
-    body_obj = dict(payload["body"]) if isinstance(payload.get("body"), dict) else payload.get("body")
-    top_col = str(payload.get("collection") or "").strip().lower()
-
-    if action == "read":
-        method = "POST" if body_obj is not None else "GET"
-    elif action == "write":
-        method = "POST"
-    elif action == "edit":
-        req_method = str(payload.get("method") or "").strip().upper()
-        if req_method in {"POST", "PATCH", "PUT"}:
-            method = req_method
-        elif path.split("?", 1)[0].startswith("/rag/documents"):
-            method = "POST"
-        else:
-            method = "PATCH"
-    elif action == "delete":
-        method = "DELETE"
-    else:
-        raise ValidationError("Unsupported broker action")
-
-    if top_col:
-        if isinstance(body_obj, dict) and "collection" not in body_obj and "namespace" not in body_obj:
-            body_obj["collection"] = top_col
-        elif body_obj is None and "collection=" not in path and "namespace=" not in path:
-            sep = "&" if "?" in path else "?"
-            path = f"{path}{sep}collection={urllib.parse.quote(top_col, safe='')}"
-
+    method = payload["method"]
+    body_obj = payload.get("body")
     body_bytes = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
     headers = {
         "Authorization": f"Bearer {binding['upstream_secret']}",
@@ -622,7 +656,7 @@ class KeyBroker:
             if any(s not in VALID_BROKER_ACTIONS for s in requested_scopes):
                 raise ValidationError("Invalid scope requested")
 
-        with self._store._lock:  # noqa: SLF001
+        with self._store._access_transaction():  # noqa: SLF001
             self._store._require_project(norm_org, norm_repo)  # noqa: SLF001
             access = self._store.resolve_effective_access(norm_actor, norm_repo, org_id=norm_org)
             if not access["allowed"]:
@@ -636,9 +670,12 @@ class KeyBroker:
             effective_ttl = ttl_seconds if ttl_seconds is not None else int(member_policy["ttl_seconds"])
 
             if not is_owner:
+                if effective_ttl > int(member_policy["ttl_seconds"]):
+                    raise AuthorizationError("Requested lifetime exceeds the teammate lease policy")
                 if lane == "prod":
                     if access["role"] == "reviewer" or not perms["live_app_data"]:
                         raise AuthorizationError("Live app data access is not enabled for this teammate")
+                    member_actions &= {"read", "write"}
                 elif not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
                     raise AuthorizationError("Working key lease is not enabled for this teammate")
                 if access["role"] == "reviewer" and requested_scopes is not None and any(s != "read" for s in requested_scopes):
@@ -673,7 +710,7 @@ class KeyBroker:
                 if not is_owner and not collection_pattern_covers(member_cols, lease_cols):
                     raise AuthorizationError("Requested collections exceed teammate group or lease policy")
             else:
-                lease_cols = list(binding_cols) if is_owner else _intersect_collection_patterns(binding_cols, member_cols)
+                lease_cols = list(binding_cols) if is_owner else intersect_collection_patterns(binding_cols, member_cols)
 
             raw_lease = f"acs_lease_{secrets.token_urlsafe(24)}"
             lease_id = f"lease_{secrets.token_hex(8)}"
@@ -712,7 +749,6 @@ class KeyBroker:
                     "expires_at": expires_at,
                 },
             )
-            self._store._conn.commit()  # noqa: SLF001
 
         return {
             "lease_id": lease_id,
@@ -843,6 +879,7 @@ class KeyBroker:
                 if lane == "prod":
                     if access["role"] == "reviewer" or not perms["live_app_data"]:
                         raise AuthorizationError("Live app data access has been switched off for this teammate")
+                    member_actions &= {"read", "write"}
                 elif not (perms["working_key_lease"] or perms["dev_ledger_and_test_data"]):
                     raise AuthorizationError("Project data and key access has been switched off")
                 if access["role"] == "reviewer" and action != "read":
@@ -864,7 +901,8 @@ class KeyBroker:
             effective_cols = lease_cols if lease_cols is not None else binding_cols
             targets, is_unscoped_id_path, has_unscoped_batch_item = _extract_request_collections(payload_dict)
 
-            if binding_cols != ["*"] or effective_cols != ["*"] or (not is_owner and member_cols != ["*"]):
+            scoped = binding_cols != ["*"] or effective_cols != ["*"] or (not is_owner and member_cols != ["*"])
+            if scoped:
                 raw_path = str(payload_dict.get("path") or "/capabilities").strip()
                 clean_path = urllib.parse.urlsplit(raw_path).path.rstrip("/") or "/"
                 if not (action == "read" and clean_path in _METADATA_SAFE_PATHS):
@@ -880,6 +918,7 @@ class KeyBroker:
                         ):
                             raise AuthorizationError(f"Collection '{col}' is outside allowed workspace scopes")
 
+            payload_dict = _prepare_upstream_request(payload_dict, action, targets, scoped=scoped)
             binding_ctx = {
                 "binding_id": binding["binding_id"],
                 "org_id": binding["org_id"],
@@ -912,4 +951,17 @@ class KeyBroker:
             )
             self._store._conn.commit()  # noqa: SLF001
 
+        # A scoped search must not expose a hit from a different collection,
+        # even if the upstream stopped honoring the filter.
+        if scoped and action == "read" and targets and isinstance(raw_result, dict):
+            data = raw_result.get("data")
+            if isinstance(data, dict):
+                for key in ("matches", "documents"):
+                    for row in data.get(key) or []:
+                        if not isinstance(row, dict):
+                            raise AuthorizationError("Unverifiable collection response")
+                        meta = row.get("metadata")
+                        for source in (row, meta if isinstance(meta, dict) else {}):
+                            if "collection" in source and source["collection"] not in targets:
+                                raise AuthorizationError("Octo returned a different collection")
         return scrub_secret_variants(raw_result, all_secrets, mask_acs_tokens=True)

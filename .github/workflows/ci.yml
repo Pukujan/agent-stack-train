@@ -52,7 +52,7 @@ jobs:
       - name: The startup-budget auditor tests pass
         run: python scripts/test_audit_startup_budget.py
 
-      - name: The thin CLI and 6-tool MCP service tests pass
+      - name: The CLI and MCP service tests pass
         run: python scripts/test_stack_service.py
 
       - name: The workspace multitenancy, formal key-proxy, metamorphic, adversarial, and holdout suites pass
@@ -62,6 +62,15 @@ jobs:
           python scripts/test_workspace_metamorphic.py
           python scripts/test_workspace_adversarial.py
           python scripts/run_workspace_holdouts.py
+
+      - name: Agents recover work, respect access and leave evidence for the owner
+        run: |
+          python -m unittest scripts.test_connection scripts.test_project_context scripts.test_offboarding \
+            scripts.test_coordination_service scripts.test_progression scripts.test_delivery \
+            scripts.test_repo_governance scripts.test_acs_mutations scripts.test_editorial \
+            scripts.test_studio_kit_refresh scripts.test_review_hook scripts.test_review_plan \
+            scripts.test_dsh_review scripts.test_assignment scripts.test_checkout_start \
+            scripts.test_enrollment scripts.test_connect_project scripts.test_checkpoint scripts.test_antigravity
 
       - name: The root pull-request template is PCM's
         run: python scripts/test_pr_template.py
