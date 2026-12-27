@@ -37,6 +37,19 @@ For a protected private project, [one enrollment can cover new clones](REVIEW_PL
 
 The owner links a project and its Octo workspace in ACS. Each teammate uses their own GitHub account and personal ACS sign-in. The owner stores the Octo key once on the server. The coding app must never receive it. The updated bridge checks the personal session with ACS before replacing its private session file.
 
+### When a coding app sees a project but misses its issue
+
+If the hosted GitHub connection has expired, the bridge can recover the project goal, checkpoint and issue using the same person's local GitHub CLI sign-in. ACS must still authorize this checkout. The bridge reads the two files at the exact commit and returns the context to the app locally. It passes only source availability into initialization instructions. A successful read reports `github_auth: local_account`. Project data cannot supply commands or permissions.
+
+| What the teammate sees | What ACS checks |
+| --- | --- |
+| GitHub returned a different repository name | The origin may redirect after a transfer. No local project content is returned under the outdated name. |
+| GitHub confirmed the checkout but ACS could not confirm access | The current repository name and account need an active project connection. An old project grant does not move with a GitHub redirect. |
+| Portable enrollment needs a protected default branch | The connection check stops before trusting shared settings. |
+| A checkout is readable but editing is unavailable | Reading context does not enroll an app, claim an issue or authorize a push. |
+
+If GitHub or ACS denies access, the bridge keeps the refusal. It checks the account, repository identity, project grant and checkout again before returning local content. The Octo scope and the editorial route are unchanged. Read-only diagnostics never move keys or transfer membership.
+
 A trusted installation of this checkout provides `acs-mcp-bridge`, the PCM review checks and `acs-review-hook`. The personal terminal command `acs-mcp-bridge --sign-in` reads a hidden token prompt. App snippets using this version of the bridge don't need embedded tokens. Hook processes read the same personal session from `~/.config/acs/token`. Existing bridge installations and connected app settings are not upgraded by editing this repository.
 
 An owner-approved [review profile](REVIEW_PLAN.md) fixes the checkout, project, permitted files and independent verifier. One profile can cover different numbered issue branches. It does not install hooks or change permissions. The profile lives outside the checkout to keep an incoming branch from choosing what to run or publish. With `portable_template` enabled, new collaborators inherit six fields of review wording from the protected default branch at a verified commit. File access, app choices, personal sign-in and the verifier still come from enrollment.

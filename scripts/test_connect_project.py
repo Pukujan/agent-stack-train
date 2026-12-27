@@ -224,7 +224,8 @@ class ConnectProject(unittest.TestCase):
 
     def test_identity_tool_list_and_protected_branch_must_match(self):
         self.protected = False
-        self.cli(self.options, False)
+        self.assertIn("protected default branch", self.cli(self.options, False))
+        self.assertIn("protected default branch", self.cli(["--app", "codex", "--check"], False))
         self.protected = True
         with patch.object(
             Bridge,
@@ -236,6 +237,19 @@ class ConnectProject(unittest.TestCase):
             self.cli(self.options, False)
         with patch.dict(self.fx.meta, {"permissions": {"push": False}}):
             self.cli(self.options, False)
+        self.assertFalse(self.local.exists())
+
+    def test_transfer_and_missing_acs_grant_have_distinct_read_only_diagnostics(self):
+        check = ["--app", "codex", "--check"]
+        with patch.dict(self.fx.meta, full_name="another/stations"), patch.object(Bridge, "send") as rpc:
+            self.assertIn("different repository name", self.cli(check, False))
+            rpc.assert_not_called()
+        with patch.object(Bridge, "send", return_value={"error": {"code": -32603}}):
+            self.assertIn("current repository name", self.cli(check, False))
+        with patch.object(Bridge, "project_scope", return_value={}):
+            self.assertIn("could not confirm access", self.cli(check, False))
+        self.assertIn("local enrollment", self.cli(check, False))
+        self.assertEqual(self.fx.pushes, 0)
         self.assertFalse(self.local.exists())
 
     def test_existing_limits_cannot_be_overwritten(self):
