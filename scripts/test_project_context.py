@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from stack_service.key_broker import DECISION_CONTEXT_QUERY, KeyBroker  # noqa: E402
+from stack_service.key_broker import PROJECT_DECISION_QUERY, KeyBroker  # noqa: E402
 from stack_service.mcp_tools import stack_file_goal, stack_record_decision, stack_start_task  # noqa: E402
 from stack_service.workspace_store import WorkspaceStore  # noqa: E402
 
@@ -44,6 +44,8 @@ class ProjectContextTests(unittest.TestCase):
         def upstream(binding, action, payload):
             self.calls.append((binding["repo"], binding["lane"], action, payload))
             reply = self.replies[payload["path"]]
+            if callable(reply):
+                return reply(payload["body"])
             if isinstance(reply, Exception):
                 raise reply
             return reply
@@ -75,6 +77,62 @@ class ProjectContextTests(unittest.TestCase):
     def start(self, **args):
         return stack_start_task({"repo": REPO, **args}, access=self.ctx)
 
+    def test_current_decision_is_selected_before_the_five_hit_cutoff(self):
+        self.bind()
+        tags = {"repo": REPO, "kind": "decision", "status": "current"}
+        latest = {"title": "decision/weeks", "content": "Show six weeks", "collection": SANDBOX,
+                  "metadata": tags}
+        noise = [
+            {**latest, "metadata": {**tags, field: other}, "content": "Unrelated"}
+            for field, other in (("repo", "studio/other"), ("kind", "merged_pr"), ("status", "pending"))
+        ] + [{**latest, "content": "Earlier version", "old": True}]
+
+        def search(body):
+            filters = body["filter"]
+            wanted = filters.get("metadata", {})
+            matches = [
+                row for row in corpus
+                if all(row["metadata"].get(k) == v for k, v in wanted.items())
+                and not (filters.get("latestVersionOnly") and row.get("old"))
+            ]
+            return {"status": 200, "data": {"matches": matches[:body["limit"]]}}
+
+        self.replies["/rag/query"] = search
+        for decoy in noise:
+            for count in (0, 5, 11):
+                with self.subTest(decoy=decoy, count=count):
+                    corpus = [decoy] * count + [latest]
+                    result = self.start(query="weekly visits")
+                    self.assertEqual([d["excerpt"] for d in result["decisions"]], ["Show six weeks"])
+        corpus = noise * 3 + [latest]
+        preview = stack_record_decision(DECISION, access=self.ctx)
+        self.assertEqual([d["title"] for d in preview["possible_superseded_decisions"]], ["decision/weeks"])
+
+    def test_affected_task_is_selected_before_the_ten_link_cutoff(self):
+        self.bind()
+        link = {"decisionRepo": REPO, "taskRepo": REPO, "taskStatus": "open", "decisionStatus": "current",
+                "decisionKey": "weeks", "taskKey": "dashboard"}
+        predicates = {
+            "toLower(d.repo) = $repo": ("decisionRepo", REPO, "studio/other"),
+            "toLower(t.repo) = $repo": ("taskRepo", REPO, "studio/other"),
+            "d.status = 'current'": ("decisionStatus", "current", "superseded"),
+            "t.status = 'open'": ("taskStatus", "open", "closed"),
+        }
+
+        def graph(body):
+            query = body["query"].split("LIMIT")[0]
+            rows = [r for r in links if all(r[field] == value for expr, (field, value, _) in predicates.items()
+                                            if expr in query)]
+            return {"status": 200, "data": {"rows": rows[:10]}}
+
+        self.replies["/graph/query"] = graph
+        for field, _, other in predicates.values():
+            with self.subTest(field=field):
+                links = [{**link, field: other}] * 10 + [link]
+                result = self.start(query="week")
+                self.assertEqual([row["task_key"] for row in result["affected_tasks"]], ["dashboard"])
+                self.assertEqual(self.calls[-1][3]["body"]["params"], {"repo": REPO})
+
     def test_sandbox_uses_only_bound_read_targets_and_revokes(self):
         self.bind()
         tags = {"kind": "decision", "status": "current", "collection": SANDBOX}
@@ -101,10 +159,14 @@ class ProjectContextTests(unittest.TestCase):
         self.assertEqual([m["task_key"] for m in out["affected_tasks"]], ["open"])
         self.assertEqual([c[:3] for c in self.calls], [(REPO, "dev_test", "read")] * 3)
         self.assertEqual(self.calls[1][3]["body"], {
-            "workspaceId": "workspace-one", "query": "storage", "filter": {"collection": SANDBOX}, "limit": 5,
+            "workspaceId": "workspace-one", "query": "storage", "limit": 5,
+            "filter": {
+                "collection": SANDBOX, "latestVersionOnly": True,
+                "metadata": {"kind": "decision", "status": "current", "repo": {"$in": [REPO, "Studio/SAMPLE"]}},
+            },
         })
         self.assertEqual(self.calls[2][3]["body"]["namespace"], "test_decisions")
-        self.assertEqual(self.calls[2][3]["body"]["query"], DECISION_CONTEXT_QUERY)
+        self.assertEqual(self.calls[2][3]["body"]["query"], PROJECT_DECISION_QUERY)
         for secret in ("fixture-workspace-secret", "override-never-use", "acs_lease_", "workspace-one"):
             self.assertNotIn(secret, json.dumps(out))
         row = self.store._conn.execute("SELECT * FROM key_leases").fetchone()

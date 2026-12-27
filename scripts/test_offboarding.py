@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from stack_service.key_broker import DECISION_CONTEXT_QUERY, KeyBroker
+from stack_service.key_broker import DECISION_CONTEXT_QUERY, PROJECT_DECISION_QUERY, KeyBroker
 from stack_service.workspace_api import handle_workspace_http
 from stack_service.workspace_store import (
     AuthenticationError,
@@ -225,7 +225,23 @@ class AccessTests(unittest.TestCase):
         self.assertNotIn("body", request)
         read(path="/graph/query", method="POST",
              body={"namespace": "public", "language": "cypher", "query": DECISION_CONTEXT_QUERY})
-        self.assertEqual(self.forwarded[-1][2]["body"]["namespace"], "public")
+        bound = self.forwarded[-1][2]["body"]
+        self.assertEqual(bound, {
+            "namespace": "public", "language": "cypher", "query": PROJECT_DECISION_QUERY,
+            "params": {"repo": "demo/app"},
+        })
+        read(path="/graph/query", method="POST", body=bound)
+        self.assertEqual(self.forwarded[-1][2]["body"], bound)
+        count = len(self.forwarded)
+        for changed in (
+            {"params": {"repo": "demo/other"}},
+            {"params": {"repo": "demo/app", "extra": "ignored"}},
+            {"params": {}},
+            {"query": DECISION_CONTEXT_QUERY},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(AuthorizationError):
+                read(path="/graph/query", method="POST", body={**bound, **changed})
+        self.assertEqual(len(self.forwarded), count)
 
 
 if __name__ == "__main__":

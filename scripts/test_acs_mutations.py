@@ -170,6 +170,24 @@ class MutationTests(unittest.TestCase):
             test_project_context.ProjectContextTests, "test_sandbox_uses_only_bound_read_targets_and_revokes",
         )
 
+    def test_past_document_versions_cannot_fill_the_lookup(self):
+        self.detects(
+            project_context.Memory.read, 'filters["latestVersionOnly"] = True', 'filters["latestVersionOnly"] = False',
+            test_project_context.ProjectContextTests, "test_current_decision_is_selected_before_the_five_hit_cutoff",
+        )
+
+    def test_other_projects_cannot_crowd_out_the_current_decision(self):
+        self.detects(
+            project_context.Memory.read, '"repo": target, ', '',
+            test_project_context.ProjectContextTests, "test_current_decision_is_selected_before_the_five_hit_cutoff",
+        )
+
+    def test_graph_selection_precedes_the_link_limit(self):
+        self.detects(
+            key_broker._prepare_upstream_request, "if scoped or bound:", "if bound:",
+            test_project_context.ProjectContextTests, "test_affected_task_is_selected_before_the_ten_link_cutoff",
+        )
+
     def test_untagged_documents_are_not_shared_project_decisions(self):
         self.detects(
             project_context._matches_repo, "bool(named) or not required", "True",

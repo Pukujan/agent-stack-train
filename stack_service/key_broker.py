@@ -43,11 +43,18 @@ from .workspace_store import (
 )
 
 VALID_BROKER_ACTIONS = frozenset({"read", "write", "edit", "delete"})
-DECISION_CONTEXT_QUERY = (
-    "MATCH (d:Decision)-[:AFFECTS]->(t:OpenTask) "
+_DECISION_LINKS = "MATCH (d:Decision)-[:AFFECTS]->(t:OpenTask) "
+_DECISION_FIELDS = (
     "RETURN d.key AS decisionKey, d.title AS decisionTitle, d.status AS decisionStatus, "
     "d.repo AS decisionRepo, t.key AS taskKey, t.title AS taskTitle, "
     "t.status AS taskStatus, t.repo AS taskRepo LIMIT 10"
+)
+DECISION_CONTEXT_QUERY = _DECISION_LINKS + _DECISION_FIELDS
+PROJECT_DECISION_QUERY = (
+    _DECISION_LINKS
+    + "WHERE toLower(d.repo) = $repo AND toLower(t.repo) = $repo "
+    + "AND d.status = 'current' AND t.status = 'open' "
+    + _DECISION_FIELDS
 )
 _COLLECTION_PATTERN_RE = re.compile(r"^(?:\*|[a-z0-9][a-z0-9_.-]{0,62}\*?)$")
 _COLLECTION_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
@@ -219,7 +226,7 @@ def _extract_request_collections(payload: dict[str, Any]) -> tuple[list[str], bo
 
 
 def _prepare_upstream_request(
-    payload: dict[str, Any], action: str, targets: list[str], *, scoped: bool
+    payload: dict[str, Any], action: str, targets: list[str], *, scoped: bool, repo: str
 ) -> dict[str, Any]:
     """Authorize the actual wire method and place the scope where Octo applies it."""
     request = dict(payload)
@@ -262,10 +269,18 @@ def _prepare_upstream_request(
         return request
     if route == "/graph/query":
         if (method != "POST" or not body or body.get("language") != "cypher"
-                or body.get("query") != DECISION_CONTEXT_QUERY
-                or set(body) - {"workspaceId", "namespace", "language", "query"}
+                or set(body) - {"workspaceId", "namespace", "language", "query", "params"}
                 or not isinstance(body.get("namespace"), str) or not body["namespace"].strip()):
             raise AuthorizationError("Only the read-only decision context query is available")
+        # Accept the original fixed request or an already bound request forwarded
+        # by another bridge. The only binding comes from the authorized project.
+        params = {"repo": repo}
+        original = body.get("query") == DECISION_CONTEXT_QUERY and "params" not in body
+        bound = body.get("query") == PROJECT_DECISION_QUERY and body.get("params") == params
+        if not (original or bound):
+            raise AuthorizationError("The decision query must match the authorized project")
+        if scoped or bound:
+            request["body"] = {**body, "query": PROJECT_DECISION_QUERY, "params": params}
         return request
     if scoped and not (query or documents):
         raise AuthorizationError("This endpoint cannot enforce collection-scoped access")
@@ -918,7 +933,7 @@ class KeyBroker:
                         ):
                             raise AuthorizationError(f"Collection '{col}' is outside allowed workspace scopes")
 
-            payload_dict = _prepare_upstream_request(payload_dict, action, targets, scoped=scoped)
+            payload_dict = _prepare_upstream_request(payload_dict, action, targets, scoped=scoped, repo=norm_repo)
             binding_ctx = {
                 "binding_id": binding["binding_id"],
                 "org_id": binding["org_id"],

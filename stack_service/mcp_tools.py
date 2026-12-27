@@ -362,7 +362,10 @@ def stack_start_task(
     query = redact_secrets(query[:1200] or f"active decisions and constraints for {repo}", hints)
     client = ws_id = None
     if session:
-        memory = scoped_memory(handle, broker, repo, live, memory_query, collection=collection, namespace=namespace)
+        memory = scoped_memory(
+            handle, broker, repo, live, memory_query, collection=collection, namespace=namespace,
+            repo_spelling=str(args.get("repo") or ctx.get("github_repo") or ""),
+        )
         if memory.decisions_status == "denied":
             warnings.append("Per-project Octo ledger locked by the current project scope")
         elif memory.decisions_status == "unconfigured":
@@ -864,6 +867,7 @@ def stack_record_decision(
             handle, broker, repo, live, redact_secrets(f"{title} {summary}", hints),
             collection=str(args.get("collection") or "").strip(),
             namespace=str(args.get("namespace") or "").strip(),
+            repo_spelling=str(args.get("repo") or access_ctx.get("github_repo") or ""),
             graph=False, read=check_supersedes and not supersedes_key,
         )
         plan.update(collection=memory.collection, namespace=memory.namespace)

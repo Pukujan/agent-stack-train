@@ -94,6 +94,14 @@ The test controller handles the checkout, claim, verification, draft and release
 
 The scoped Octo startup path reads only an allowed development memory collection and decision namespace. It asks for a read lease lasting at most 60 seconds and attempts revocation immediately after the lookup. A document must identify the matching collection and repository, carry the kind `decision` and have status `current`. A graph link must name the project on both ends, a current decision and an open task. Older records missing these labels will not appear as current decisions. The result distinguishes filtered, empty, denied, unconfigured and unavailable sources. This filter does not establish customer-level data isolation inside an application. A permitted direct collection read is still governed by that collection's access policy.
 
+### How a new agent finds the dashboard decision
+
+Suppose another team has five recent conversations about weekly visits. ACS asks Octo to select the project's current decisions from the latest document versions **before** ranking five hits. The same lookup informs a preview of a proposed decision. Pending notes stay out of the results. The project graph selects current decisions linked to open tasks in this repository before returning up to ten links. ACS checks the returned tags again.
+
+For a shared decision, store the repository in lowercase `owner/name` form in document metadata with `kind: decision` and `status: current`. Octo matches the metadata exactly. ACS also accepts the spelling supplied in this request when it identifies the same project. An older record with different casing may be missed. A repository transfer needs an explicit review of access and old records. The lookup cannot transfer them. This search uses development documents and the approved project graph namespace. It does not search the native Octo ledger.
+
+### Recovering a delivery
+
 The local journal recovers lost replies. After a push, a clean checkout can reconstruct a matching operation from Git receipts and GitHub records under a new claim, with the same actor and verified inputs. This does not recover unpushed changes.
 
 Once the writer releases the issue or their claim expires, a teammate can claim it, check out the last saved branch head and add a verified change. ACS checks the draft number, author, fingerprint, prior writer and issue receipt. A missing, edited, approved or mismatched draft stops delivery. The original opener stays visible. The new writer uses their own GitHub account. A teammate cannot replay a prior write as its author. A read-only stop leaves the draft unchanged. GitHub can still change between a final check and a network write.
