@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -53,9 +54,37 @@ def require(test, reason):
         raise RuntimeError(reason)
 
 
+def sandbox_actor(repo):
+    """Verify the current private repository before touching a workspace or issuing a lease."""
+    require(
+        re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-][a-z0-9_.-]*", repo) and ".." not in repo,
+        "Set ACS_TEST_REPOSITORY to the approved development repository",
+    )
+
+    def get(path):
+        try:
+            return json.loads(subprocess.check_output(
+                ["gh", "api", "--hostname", "github.com", "--method", "GET", path],
+                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True, timeout=15,
+                env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+            ))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError("GitHub could not confirm the sandbox identity") from None
+
+    info = get("repos/" + repo)
+    require(
+        info.get("private") is True and info.get("full_name", "").lower() == repo
+        and info.get("archived") is False and info.get("disabled") is False,
+        "Expected the current private repository name. A moved project requires a matching ACS connection.",
+    )
+    actor = get("user").get("login", "").lower()
+    require(re.fullmatch("[a-z0-9-]{1,39}", actor), "GitHub account unavailable")
+    return actor
+
+
 class Sandbox:
     def __init__(self):
-        require(re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_.-]+", REPO), "Set ACS_TEST_REPOSITORY to the approved development repository")
+        self.actor = sandbox_actor(REPO)
         label = os.environ.get("ACS_TEST_BINDING_LABEL", "").strip()
         slug = os.environ.get("ACS_TEST_WORKSPACE_SLUG", "").strip()
         name = os.environ.get("ACS_TEST_WORKSPACE_NAME", "").strip()
@@ -66,6 +95,8 @@ class Sandbox:
         binding = next((b for b in gov["octo_bindings"] if b["lane"] == "dev_test"), {})
         require(
             gov["role"] == "owner"
+            and gov.get("allowed") is True
+            and gov.get("handle") == self.actor
             and gov["repo"].lower() == REPO
             and binding.get("target_ref") == label
             and set(binding["allowed_collections"])

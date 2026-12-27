@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.check_sandbox_isolation import REPO, Sandbox, require
+from scripts.check_sandbox_isolation import REPO, Sandbox, require, sandbox_actor
 from stack_service.bridge import Bridge
 from stack_service.key_broker import KeyBroker
 from stack_service.mcp_server import RequestAccess, handle_rpc_message
@@ -33,7 +33,7 @@ def startup(root: Path, kit: Path, *, review=False) -> dict:
     bridge = Bridge(sandbox.session, root)
     require(bridge.target == (REPO, 2), "Wrong private sandbox branch")
     store = WorkspaceStore(":memory:")
-    org, actor = "sandbox", (REPO.split("/")[0] if review else "local-tester")
+    org, actor = "sandbox", (sandbox.actor if review else "local-tester")
     store.create_organization(org, "Test", actor)
     store.add_project(actor, org, REPO)
     session = store.create_session(actor)
@@ -206,7 +206,8 @@ def startup(root: Path, kit: Path, *, review=False) -> dict:
 
 
 def hosted(root: Path) -> bool:
-    """Compare hosted behavior with this checkout. No local replacement for missing tools."""
+    """Exercise the installed bridge contract. Report when GitHub reads were recovered locally."""
+    actor = sandbox_actor(REPO)
     session = (Path.home() / ".config/acs/token").read_text().strip()
     bridge = Bridge(session, root)
     require(bridge.target == (REPO, 2), "Wrong private sandbox branch")
@@ -224,6 +225,11 @@ def hosted(root: Path) -> bool:
         return value
 
     tools = request("tools/list").get("tools", [])
+    grant = bridge.project_scope(REPO) if tools else {}
+    if (grant.get("allowed") is not True or grant.get("repo") != REPO
+            or grant.get("handle") != actor or grant.get("role") != "owner"):
+        print("Hosted ACS did not confirm this GitHub account and current sandbox name. Startup stopped.")
+        return False
     present = any(t["name"] == "stack_coordinate_task" for t in tools)
     data = request(
         "tools/call", name="stack_start_task",
@@ -251,6 +257,8 @@ def hosted(root: Path) -> bool:
         "issue_status": state.get("repo") == REPO and state.get("issue_number") == 2 and state.get("outcome") == "status",
     }
     print("Hosted project startup, tools listed", len(tools))
+    source = data.get("source_status", {}).get("github_auth")
+    print("GitHub context source", source or ("hosted" if data.get("github_connected") else "missing"))
     print(json.dumps(checks, sort_keys=True))
     return all(checks.values())
 

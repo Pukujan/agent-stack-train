@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
+import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -12,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib import request, error
 
+from scripts import check_sandbox_isolation as sandbox
 from stack_service.bridge import Bridge, save_sign_in
 from stack_service.key_broker import KeyBroker
 from stack_service.mcp_server import create_http_server
@@ -160,6 +164,45 @@ class Connection(unittest.TestCase):
                 self.rpc("stack_start_task", {})["source_status"]["project_goal"],
                 "unconfigured",
             )
+
+    def test_real_session_reconnect_uses_same_account_and_keeps_scoped_memory(self):
+        self.store.revoke_session(self.parent)
+        head = "b" * 40
+
+        def github(path):
+            if path == "user":
+                return {"login": "Sara"}
+            if path == "repos/" + REPO:
+                return {"id": 23, "full_name": REPO, "permissions": {"pull": True}}
+            if path == f"repos/{REPO}/issues/11":
+                return {"number": 11, "state": "open", "title": "Check weekly totals"}
+            self.assertTrue(path.endswith("?ref=" + head))
+            text = b"Compare totals" if "PROJECT" in path else b"Test the mobile chart"
+            return {"content": base64.b64encode(text).decode(), "encoding": "base64"}
+
+        with (
+            patch("stack_service.bridge.project", return_value=(REPO, 11)),
+            patch("stack_service.bridge.subprocess.run") as run,
+            patch("stack_service.bridge.ENDPOINT", self.url + "/mcp"),
+            patch.dict(os.environ, GH_HOST="github.com"),
+        ):
+            run.return_value.stdout = head
+            client = Bridge(self.session, self.base)
+            msg = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "stack_start_task", "arguments": {"query": "Improve the chart", "max_tokens": 2500}
+            }}
+            with patch.object(client, "_github_read", side_effect=github):
+                out = client.exchange(msg)["result"]["structuredContent"]
+            self.assertEqual(out["source_status"]["github_auth"], "local_account")
+            self.assertEqual(out["project_goal"], "Compare totals")
+            self.assertEqual(out["pcm_current"], "Test the mobile chart")
+            self.assertEqual(out["issue"]["number"], 11)
+            self.assertEqual(out["decisions"][0]["excerpt"], "Weekly totals only")
+            self.assertFalse(client._owned)
+            self.store.revoke_session(self.session)
+            with patch.object(client, "_github_read") as read:
+                self.assertIn("error", client.exchange(msg))
+                read.assert_not_called()
 
     def test_same_saved_account_one_winner_via_http(self):
         with self.assertRaises(error.HTTPError) as exc:
@@ -430,7 +473,166 @@ class Connection(unittest.TestCase):
                 self.assertIn("issue", result["result"]["instructions"])
 
 
+class CheckoutRecovery(unittest.TestCase):
+    """A coding app can recover missing context, never grant itself a new project."""
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"GH_HOST": "github.com"}))
+        self.origin = self.enterContext(patch("stack_service.bridge.project", return_value=(REPO, 11)))
+        self.sha = "d" * 40
+        self.run_git = self.enterContext(patch("stack_service.bridge.subprocess.run"))
+        self.run_git.return_value.stdout = self.sha
+        self.bridge = Bridge("acs_sess_example_test", Path("/offline"))
+        self.actor = "sam"
+        self.canonical = REPO
+        self.grant = {"handle": "sam", "role": "reviewer", "allowed": True, "repo": REPO, "org_id": "studio"}
+        self.ctx = {
+            "repo": REPO, "context_revision": self.sha, "github_connected": False,
+            "max_tokens": 1800, "harness_access": {"role": "reviewer"},
+            "source_status": {"github_auth": "reconnect_required", "issue": "unconfigured",
+                              "project_goal": "unconfigured", "pcm_current": "unconfigured", "decisions": "denied"},
+            "project_goal": None, "pcm_current": None, "issue": None,
+            "studio_kit": {"matched_rules": [], "resources": []},
+            "decisions": [], "affected_tasks": [],
+            "warnings": ["GitHub context unavailable. Reconnect.", "GitHub issue lookup skipped (unconfigured)",
+                         "No memory access"],
+        }
+        self.reply = {"result": {"structuredContent": self.ctx, "content": []}}
+        self.sent = []
+        self.reads = []
+        self.enterContext(patch.object(self.bridge, "send", side_effect=self.serve))
+        self.enterContext(patch.object(self.bridge, "_github_read", side_effect=self.read))
+
+    def serve(self, msg, **kw):
+        self.sent.append(copy.deepcopy(msg))
+        if msg["method"] == "initialize":
+            return {"result": {}}
+        if msg["params"]["name"] == "stack_get_governance_and_scope":
+            return {"result": {"structuredContent": self.grant}}
+        self.assertEqual(msg["params"]["name"], "stack_start_task")
+        return self.reply
+
+    def read(self, path):
+        self.reads.append(path)
+        if path == "user":
+            return {"login": self.actor}
+        if path == "repos/" + REPO:
+            return {"id": 31, "full_name": self.canonical, "permissions": {"pull": True}}
+        if path == f"repos/{REPO}/issues/11":
+            return {"number": 11, "title": "Compare totals", "state": "open", "body": "acs_sess_example_test"}
+        for name, text in (("PROJECT.md", "Fieldnotes"), ("checkpoints/CURRENT.md", "Review chart")):
+            if path == f"repos/{REPO}/contents/{name}?ref={self.sha}":
+                return {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+        self.fail("A local read was outside the checkout")
+
+    def start(self, **args):
+        return self.bridge.exchange({"method": "tools/call", "params": {
+            "name": "stack_start_task", "arguments": args,
+        }})
+
+    def test_automatic_start_and_call_share_scope_without_sending_content(self):
+        result = self.bridge.exchange({"method": "initialize"})["result"]
+        self.assertIn("project_goal, pcm_current, issue", result["instructions"])
+        self.assertNotIn("Fieldnotes", str(result))
+        reply = self.start()["result"]
+        data = reply["structuredContent"]
+        self.assertEqual(data, json.loads(reply["content"][0]["text"]))
+        self.assertTrue(data["within_budget"])
+        self.assertEqual(data["source_status"]["github_auth"], "local_account")
+        self.assertEqual(data["source_status"]["decisions"], "denied")
+        self.assertEqual(data["warnings"], ["No memory access"])
+        self.assertEqual((data["project_goal"], data["pcm_current"], data["issue"]["number"]),
+                         ("Fieldnotes", "Review chart", 11))
+        self.assertNotIn("acs_sess_example_test", str(reply))
+        self.assertNotIn("Fieldnotes", str(self.sent))
+        self.assertFalse(self.ctx["github_connected"])
+
+    def test_other_account_or_transferred_repository_never_supplies_content(self):
+        self.actor = "somebody-else"
+        self.assertIs(self.start(), self.reply)
+        self.assertEqual(self.reads, ["user"])
+        self.actor = "sam"
+        self.canonical = "new-owner/fieldnotes"
+        self.assertIs(self.start(), self.reply)
+        self.assertEqual(self.reads, ["user", "user", "repos/" + REPO])
+
+    def test_server_refusals_and_mismatched_requests_stay_unmodified(self):
+        for state in ("denied", "not_found_or_inaccessible", "unavailable", "ok"):
+            for source in ("project_goal", "pcm_current", "issue"):
+                with patch.dict(self.ctx["source_status"], {source: state}):
+                    self.assertIs(self.start(), self.reply)
+        for args in ({"repo": "other/example"}, {"revision": "e" * 40}, {"issue_number": 3}):
+            self.assertIs(self.start(**args), self.reply)
+        for changes in ({"allowed": False}, {"role": "owner"}, {"repo": "other/example"}):
+            with patch.dict(self.grant, changes):
+                self.assertIs(self.start(), self.reply)
+        with patch.dict(os.environ, GH_HOST="example.invalid"):
+            self.assertIs(self.start(), self.reply)
+        self.assertFalse(self.reads)
+
+    def test_access_or_checkout_change_discards_in_flight_reads(self):
+        for attr, replies in (
+            ("project_scope", [self.grant, {**self.grant, "allowed": False}]),
+            ("project_scope", [self.grant, {**self.grant, "org_id": "different"}]),
+        ):
+            with patch.object(self.bridge, attr, side_effect=replies):
+                self.assertIs(self.start(), self.reply)
+        self.origin.side_effect = [(REPO, 11), (REPO, 12)]
+        self.assertIs(self.start(), self.reply)
+
+    def test_identity_cannot_switch_during_lookup(self):
+        for key, value in (("id", 32), ("full_name", "other/project"), ("permissions", {"pull": False})):
+            def changed(path):
+                data = self.read(path)
+                if path == "repos/" + REPO and self.reads.count(path) == 2:
+                    data[key] = value
+                return data
+            self.reads.clear()
+            with patch.object(self.bridge, "_github_read", side_effect=changed):
+                self.assertIs(self.start(), self.reply)
+
+    def test_missing_checkpoint_preserves_other_facts(self):
+        def missing(path):
+            if "CURRENT.md" in path:
+                raise subprocess.CalledProcessError(1, "gh")
+            return self.read(path)
+        with patch.object(self.bridge, "_github_read", side_effect=missing):
+            data = self.start()["result"]["structuredContent"]
+        self.assertEqual(data["source_status"]["pcm_current"], "unavailable")
+        self.assertEqual(data["project_goal"], "Fieldnotes")
+        self.assertEqual(data["issue"]["number"], 11)
+        self.assertIsNone(data["pcm_current"])
+
+
 class PrivateSignIn(unittest.TestCase):
+    def test_sandbox_checks_current_repository_and_actual_user_before_access(self):
+        repo = {"full_name": REPO, "private": True, "archived": False, "disabled": False}
+        with patch.object(sandbox, "REPO", REPO), patch.object(sandbox.Sandbox, "tool") as tool:
+            for info in ({**repo, "full_name": "another/fieldnotes"}, {**repo, "private": False}):
+                with patch("subprocess.check_output", return_value=json.dumps(info)), self.assertRaises(RuntimeError):
+                    sandbox.Sandbox()
+            tool.assert_not_called()
+            with patch("subprocess.check_output", side_effect=[json.dumps(repo), '{"login":"Sam"}']):
+                self.assertEqual(sandbox.sandbox_actor(REPO), "sam")
+            with (
+                patch.object(sandbox, "sandbox_actor", return_value="sam"),
+                patch.dict(os.environ, ACS_TEST_BINDING_LABEL="test", ACS_TEST_WORKSPACE_SLUG="lab",
+                           ACS_TEST_WORKSPACE_NAME="Lab"),
+                patch.object(Path, "read_text", return_value="acs_sess_example_test"),
+                patch.object(sandbox.Sandbox, "proxy") as proxy,
+            ):
+                tool.return_value = {
+                    "repo": REPO, "handle": "different", "allowed": True, "org_id": "lab",
+                    "role": "owner", "octo_bindings": [{
+                        "lane": "dev_test", "target_ref": "test",
+                        "allowed_collections": ["dev_sandbox_acs_test", "test_*"],
+                        "upstream_host": "octodb.design-bakery.com",
+                    }],
+                }
+                with self.assertRaisesRegex(RuntimeError, "Unexpected project binding"):
+                    sandbox.Sandbox()
+                proxy.assert_not_called()
+
     def test_only_validated_sign_in_replaces_saved_session(self):
         with (
             tempfile.TemporaryDirectory() as d,

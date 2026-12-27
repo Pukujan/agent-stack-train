@@ -63,6 +63,25 @@ def _connection(root, home):
         raise ConnectionErrorMessage(
             "A private, saved ACS sign-in is required."
         ) from None
+    try:
+        actor = normalize_handle(checked(root, "gh", "api", "user", "--jq", ".login"))
+
+        def read(suffix, fields):
+            data = json.loads(
+                checked(root, "gh", "api", f"repos/{repo}{suffix}", "--jq", fields)
+            )
+            if not suffix and isinstance(data, dict) and str(data.get("full_name", "")).lower() != repo:
+                raise ConnectionErrorMessage(
+                    "GitHub returned a different repository name. After a move or rename, "
+                    "the checkout and ACS project must both match the current GitHub repository."
+                )
+            return data
+
+        meta = plan._review_project(read, repo)
+    except (RuntimeError, OSError, ValueError):
+        raise ConnectionErrorMessage(
+            "GitHub must confirm the account and push permission for this private project."
+        ) from None
     listed = (
         bridge.send(
             {"jsonrpc": "2.0", "id": "connect", "method": "tools/list", "params": {}}
@@ -72,7 +91,8 @@ def _connection(root, home):
     offered = {t["name"]: t for t in listed.get("result", {}).get("tools", [])}
     if "error" in listed or not offered:
         raise ConnectionErrorMessage(
-            "The signed-in ACS service did not confirm its tools."
+            "GitHub confirmed this checkout, but ACS did not confirm its tools for the current "
+            "repository name. Check project access and your ACS sign-in."
         )
     if "stack_coordinate_task" not in offered:
         raise ConnectionErrorMessage(
@@ -82,20 +102,31 @@ def _connection(root, home):
         raise ConnectionErrorMessage(
             "The connected ACS service lacks project startup or access checks."
         )
-    try:
-        actor = normalize_handle(checked(root, "gh", "api", "user", "--jq", ".login"))
-
-        def read(suffix, fields):
-            return json.loads(
-                checked(root, "gh", "api", f"repos/{repo}{suffix}", "--jq", fields)
-            )
-
-        meta = plan._review_project(read, repo)
-    except (RuntimeError, OSError, ValueError):
+    # Verify the live account before reading project-controlled setup files.
+    grant = bridge.project_scope(repo)
+    if (
+        grant.get("repo") != repo
+        or not grant.get("org_id") or grant.get("allowed") is not True
+    ):
         raise ConnectionErrorMessage(
-            "GitHub must confirm the account and push permission for this private project."
-        ) from None
+            "GitHub confirmed this checkout, but ACS could not confirm access under its current "
+            "repository name. Check the ACS project connection and personal sign-in."
+        )
+    if grant.get("handle") != actor:
+        raise ConnectionErrorMessage("The local GitHub account and ACS account differ.")
+    if grant.get("role") not in ("owner", "admin", "collaborator"):
+        raise ConnectionErrorMessage("This ACS role cannot claim work in this project.")
     return repo, actor, meta, read, bridge, offered
+
+
+def _verified_tip(read, default):
+    try:
+        return plan._protected_tip(read, default)
+    except (KeyError, RuntimeError, OSError, ValueError, TypeError):
+        raise ConnectionErrorMessage(
+            "Portable enrollment requires a protected default branch. "
+            "GitHub did not confirm protection and its exact revision."
+        ) from None
 
 
 def _check_delivery(scope, offered):
@@ -135,7 +166,7 @@ def proposal(
         raise ConnectionErrorMessage("Choose supported coding apps once each.")
     repo, actor, meta, read, bridge, offered = _connection(root, home)
     try:
-        tip = plan._protected_tip(read, meta["default_branch"])
+        tip = _verified_tip(read, meta["default_branch"])
         scope = plan._protected_json(read, tip, plan._SCOPE_PATH)
         if (
             not plan._SCOPE_REQUIRED <= scope.keys()
@@ -265,7 +296,7 @@ def main(argv=None):
             ):
                 parser.error("Check uses the current checkout and saved sign-in only.")
             repo, actor, meta, read, bridge, offered = _connection(root, home)
-            tip = plan._protected_tip(read, meta["default_branch"])
+            tip = _verified_tip(read, meta["default_branch"])
             existing = [resolve_enrollment(root, app, home) for app in args.app]
             if not all(existing):
                 raise ConnectionErrorMessage(

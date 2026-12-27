@@ -22,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import test_assignment, test_coordination_service, test_offboarding, test_progression, test_project_context
-from stack_service import assignment, coordination, key_broker, mcp_tools, progression, project_context, review_plan, review_hook
+from scripts import test_assignment, test_connection, test_coordination_service, test_offboarding, test_progression, test_project_context
+from stack_service import assignment, bridge, coordination, key_broker, mcp_tools, progression, project_context, review_plan, review_hook
 from stack_service.workspace_store import AuthorizationError, WorkspaceStore
 
 
@@ -124,6 +124,18 @@ class MutationTests(unittest.TestCase):
     def test_unassigned_requires_explicit_enrollment(self):
         self.detects(assignment.select_assignment, "allow_unassigned and not candidates", "not candidates",
                      test_assignment.Assignment, "test_unassigned_requires_opt_in_and_no_competing_issue")
+
+    def test_moved_repo_cannot_inherit_local_github_reads(self):
+        self.detects(
+            bridge.Bridge._recover_startup, 'meta["full_name"].lower() != repo', "False",
+            test_connection.CheckoutRecovery, "test_other_account_or_transferred_repository_never_supplies_content",
+        )
+
+    def test_in_flight_scope_change_stops_context_delivery(self):
+        self.detects(
+            bridge.Bridge._recover_startup, "self.project_scope(repo) != grant", "False",
+            test_connection.CheckoutRecovery, "test_access_or_checkout_change_discards_in_flight_reads",
+        )
 
     def test_push_eligibility_is_explicit(self):
         self.detects(review_plan._review_project, 'meta["permissions"].get("push") is not True',

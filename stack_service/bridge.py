@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from copy import deepcopy
 from http.client import HTTPException
 from pathlib import Path
 from urllib import error, request
@@ -187,6 +188,116 @@ class Bridge:
                 },
             }
 
+    def project_scope(self, repo):
+        grant = _coordination_state(self.send({
+            "jsonrpc": "2.0", "id": "read-scope", "method": "tools/call",
+            "params": {"name": "stack_get_governance_and_scope", "arguments": {"repo": repo}},
+        }, timeout=5))
+        return grant if isinstance(grant, dict) else {}
+
+    def _github_read(self, path):
+        # Only fixed API paths built from the verified checkout. Never run a
+        # command from a prompt, use another host or relay a local credential.
+        result = subprocess.run(
+            ["gh", "api", "--hostname", "github.com", "--method", "GET", path],
+            cwd=self.cwd, capture_output=True, text=True, check=True, timeout=5,
+            stdin=subprocess.DEVNULL, env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+        )
+        return json.loads(result.stdout)
+
+    def _recover_startup(self, reply, args, revision, target):
+        """Fill absent GitHub reads locally only for this same authorized checkout."""
+        if not target or not revision or not isinstance(args, dict):
+            return reply
+        repo, branch_issue = target
+        issue = args.get("issue_number")
+        ctx = _coordination_state(reply)
+        if not isinstance(ctx, dict):
+            return reply
+        src = ctx.get("source_status") or {}
+        if (
+            not isinstance(src, dict)
+            or src.get("github_auth") != "reconnect_required"
+            or src.get("issue") != ("unconfigured" if issue is not None else "not_requested")
+            or any(src.get(k) != "unconfigured" for k in ("project_goal", "pcm_current"))
+            or any(ctx.get(k) is not None for k in ("project_goal", "pcm_current", "issue"))
+            or ctx.get("github_connected") is not False
+            or os.environ.get("GH_HOST", "github.com") != "github.com"
+            or not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_.-]+", repo)
+            or ".." in repo or repo.endswith("/.")
+            or not isinstance(args.get("repo"), str) or args["repo"].lower() != repo
+            or ctx.get("repo") != repo or ctx.get("context_revision") != revision
+            or args.get("revision") != revision
+            or issue is not None and (type(issue) is not int or not 1 <= issue <= 2**31 - 1)
+            or branch_issue is not None and issue != branch_issue
+        ):
+            return reply
+
+        from .mcp_tools import _fit_startup_budget, redact_secrets
+        from .project_context import github_context
+
+        def fetch(path):
+            try:
+                return True, self._github_read(path), ""
+            except subprocess.CalledProcessError:
+                # A missing checkpoint must not hide a readable issue and goal.
+                return False, None, "Local GitHub read unavailable"
+
+        try:
+            grant = self.project_scope(repo)
+            if (
+                grant.get("repo") != repo or not grant.get("org_id")
+                or grant.get("allowed") is not True or not grant.get("handle")
+                or grant.get("role") not in ("owner", "admin", "collaborator", "reviewer")
+                or grant.get("role") != ctx["harness_access"]["role"]
+                or self._github_read("user")["login"].lower() != grant["handle"]
+            ):
+                return reply
+            def repository_id():
+                meta = self._github_read("repos/" + repo)
+                if meta["full_name"].lower() != repo or meta["permissions"]["pull"] is not True:
+                    return None
+                return meta["id"]
+
+            identifier = repository_id()
+            if type(identifier) is not int or identifier <= 0:
+                return reply
+            local = github_context(
+                repo, issue, fetch, include_files=True, redact=redact_secrets, revision=revision,
+            )
+            if (
+                not local["github_connected"]
+                or self._github_read("user")["login"].lower() != grant["handle"]
+                or repository_id() != identifier
+                or self.project_scope(repo) != grant or project(self.cwd) != target
+                or subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=self.cwd, check=True,
+                    capture_output=True, text=True, timeout=4,
+                ).stdout.strip() != revision
+            ):
+                return reply
+            updated = deepcopy(ctx)
+            updated["source_status"].update(local.pop("source_status"), github_auth="local_account")
+            updated.update(local)
+            updated["warnings"] = [
+                item for item in ctx["warnings"] if not item.startswith(
+                    ("GitHub context unavailable.", "GitHub issue lookup skipped (unconfigured)")
+                )
+            ]
+            if "unavailable" in (updated["source_status"][k] for k in ("project_goal", "pcm_current", "issue")):
+                updated["warnings"].append("Some project details were unavailable to the local GitHub account.")
+            updated = redact_secrets(updated, (
+                self.headers["Authorization"].removeprefix("Bearer "),
+                self.headers["X-ACS-Runner-Token"],
+            ))
+            _fit_startup_budget(updated, ctx["max_tokens"])
+            result = {**reply["result"], "structuredContent": updated,
+                      "content": [{"type": "text", "text": json.dumps(updated, indent=2)}]}
+            return {**reply, "result": result}
+        except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError, AttributeError):
+            # Keep the original incomplete status on any unconfirmed read.
+            return reply
+
     def exchange(self, msg: dict) -> dict | None:
         # Bind automatic context to this checkout, including unmerged work. An
         # unpushed local commit will be reported as unavailable by GitHub.
@@ -220,7 +331,10 @@ class Bridge:
                 if revision:
                     args.setdefault("revision", revision)
         checkout_version = self._checkout_version
+        target = self.target
         reply = self.send(msg)
+        if start:
+            return self._recover_startup(reply, params.get("arguments"), revision, target)
         if coordinate:
             state = _coordination_state(reply)
             args = params.get("arguments")
@@ -272,6 +386,7 @@ class Bridge:
             )
             or {}
         )
+        startup = self._recover_startup(startup, args, revision, target)
         ctx = startup.get("result", {}).get("structuredContent", {})
         state = ctx.get("source_status", {})
         ready = [
