@@ -58,6 +58,8 @@ The receipt holds the commit, and for each check its name, command, pass or fail
 | the description names a file, a name or tests the diff does not have | the description claims work the change does not contain |
 | the receipt was written on an older commit | its results describe an earlier version |
 | the receipt says passed, CI's run failed | trust CI |
+| checks are still pending | wait for the same review comment to update when CI finishes |
+| a matching check was skipped or neutral | the author's result is still unconfirmed |
 | the receipt names a check CI does not run | that result is the author's word only |
 | a CI check failed that the receipt leaves out | ask why |
 | the card says checks passed but there is no receipt | that is the author's word only |
@@ -70,16 +72,17 @@ The review comment goes on the pull request and is updated in place. A short not
 
 ### 1. The review (any repository)
 
-Add a caller. It needs no secrets and runs nothing from the pull request.
+Add a caller on the default branch. It needs no secrets and runs nothing from the pull request.
+Use the exact name of your CI workflow below. Configure CI to run on pull requests
+with `types: [opened, synchronize, reopened, edited]` so editing the description
+also refreshes the review. Marking a draft ready by itself does not trigger those events.
 
 ```yaml
 name: Plain pull-request review
 on:
-  pull_request_target:
-    types: [opened, edited, synchronize, reopened, ready_for_review]
   workflow_run:
     workflows: [CI]          # the name of your CI workflow
-    types: [completed]
+    types: [requested, completed]
 permissions:
   contents: read
   issues: write
@@ -87,6 +90,7 @@ permissions:
   checks: read
 jobs:
   pr-review:
+    if: github.event.workflow_run.event == 'pull_request'
     uses: Pukujan/agent-stack-train/.github/workflows/pr-review.yml@<stack-commit>
     with:
       stack_ref: <stack-commit>
@@ -95,6 +99,11 @@ jobs:
 ```
 
 Pin `<stack-commit>` to the certified commit in [`stack-releases.json`](../../stack-releases.json), as the close-on-merge callers do. `ignore_checks` leaves out checks that only repeat others' results, such as an aggregate gate.
+
+GitHub [requests the review](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run)
+when CI is requested and again when it finishes. A rerun only gets the final update.
+The review looks up an open pull request by commit. If CI is never requested,
+there is no automatic review. The comment never grants approval.
 
 ### 2. Pictures from your browser tests (apps with a screen)
 
@@ -159,7 +168,7 @@ Name before-and-after screenshots `before-<screen>.png` and `after-<screen>.png`
 ## Safety
 
 - Everything a contributor wrote (titles, descriptions, file names, steps, the receipt) is read as data. It is never run, and it is quoted as code in comments, so it cannot add links, pictures, markup or mentions.
-- The review runs on `pull_request_target` but checks out only the stack, never the pull request.
+- The `workflow_run` review checks out only the pinned stack. It reads the pull request through the GitHub API.
 - The capture runs the pull request's code with no secrets; the publish runs no pull-request code.
 - Files from a capture are checked from their contents; links, other file types and oversized files are left out and listed.
 

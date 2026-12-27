@@ -23,7 +23,7 @@ from continuity.pr_assets import Capture, asset_url, render_visuals_comment, val
 from continuity.pr_card import check_pr_card, has_visual, parse_card
 from continuity.pr_check import check_pr_body
 from continuity.pr_issue import claim_findings, plain_steps
-from continuity.pr_review import linked_issues, render_issue_comment, render_pr_comment, run_review
+from continuity.pr_review import linked_issues, post, render_issue_comment, render_pr_comment, run_review
 from continuity.verification_receipt import compare, from_body, parse_counts, redact, render, run_check
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pr_review"
@@ -72,6 +72,90 @@ class FixtureTests(unittest.TestCase):
         self.assertTrue(comment.startswith("<!-- continuity:pr-review issue pr=41 sha=3f2a9c1d7e5b -->"))
         self.assertIn("`eager-bot`", comment)
         self.assertIn("https://github.com/acme/map/pull/41", comment)
+
+    def test_pending_results_never_sound_finished_on_the_pr_or_issue(self) -> None:
+        for status in ("queued", "in_progress", "waiting"):
+            with self.subTest(status=status):
+                data = load_case("good-small-fix")["data"]
+                data["checks"][0].update(status=status, conclusion=None)
+                review = run_review(data)
+                comment = render_pr_comment(review)
+                issue = render_issue_comment(review, "acme/map", 40, 12, "reader")
+                for text in (comment, issue):
+                    self.assertIn("still pending", text)
+                    self.assertNotIn("nothing to flag", text.lower())
+                    self.assertNotIn("passed for the author and in CI", text)
+
+    def test_ci_completion_and_replay_refresh_the_same_pr_and_issue_comments(self) -> None:
+        data = load_case("good-small-fix")["data"]
+        comments: dict[int, list[dict]] = {40: [], 12: []}
+
+        def write(args: list[str], payload: dict) -> str:
+            path = args[2]
+            if args[1] == "POST":
+                target = int(path.split("/")[-2])
+                comments[target].append({"id": target, "body": payload["body"]})
+            else:
+                self.assertEqual(args[1], "PATCH")
+                comments[int(path.split("/")[-1])][0]["body"] = payload["body"]
+            return ""
+
+        with patch("continuity.pr_review._gh", side_effect=write), patch(
+            "continuity.pr_review._bot_comments", side_effect=lambda repo, number: comments[number]
+        ):
+            for status, result in (("queued", None), ("completed", "failure"), ("completed", "failure")):
+                data["checks"][0].update(status=status, conclusion=result)
+                post("acme/map", data, run_review(data))
+                self.assertEqual([len(group) for group in comments.values()], [1, 1])
+                for group in comments.values():
+                    self.assertEqual("still pending" in group[0]["body"], status == "queued")
+        self.assertIn("Trust CI", comments[40][0]["body"])
+        self.assertIn("1 thing to look at", comments[12][0]["body"])
+
+    def test_only_confirmed_results_can_back_a_passing_receipt(self) -> None:
+        for conclusion in ("skipped", "neutral", None, "stale", "unknown"):
+            with self.subTest(conclusion=conclusion):
+                data = load_case("good-small-fix")["data"]
+                data["checks"][0]["conclusion"] = conclusion
+                review = run_review(data)
+                self.assertIn("receipt-unconfirmed", [f.code for f in review.all_findings()])
+                self.assertEqual(review.matched, [])
+                self.assertNotIn("Nothing to flag", render_pr_comment(review))
+
+    def test_no_receipt_does_not_hide_a_failed_or_unfinished_check(self) -> None:
+        for body in ("A small update", "```verification-receipt\nbroken\n```"):
+            with self.subTest(body=body):
+                findings, matched = compare(body, "abcd123", [
+                    {"name": "test", "status": "queued"},
+                    {"name": "build", "status": "completed", "conclusion": "failure"},
+                ])
+                self.assertEqual(matched, [])
+                self.assertTrue({"ci-pending", "ci-failed-unmentioned"} <= {f.code for f in findings})
+
+    def test_a_partial_or_mixed_run_cannot_confirm_the_whole_result(self) -> None:
+        for extra in ({"status": "queued"}, {"status": "completed", "conclusion": "neutral"}):
+            with self.subTest(extra=extra):
+                data = load_case("good-small-fix")["data"]
+                data["checks"].append({"name": "test", **extra})
+                review = run_review(data)
+                self.assertEqual(review.matched, [])
+                self.assertNotIn("Nothing to flag", render_pr_comment(review))
+
+    def test_a_failure_cannot_be_cleared_by_a_matching_local_failure(self) -> None:
+        data = load_case("good-small-fix")["data"]
+        body = data["pr"]["body"]
+        data["pr"]["body"] = body.replace('"pass"', '"fail"')
+        data["checks"][0]["conclusion"] = "failure"
+        review = run_review(data)
+        self.assertIn("ci-failed", [f.code for f in review.all_findings()])
+        self.assertNotIn("Nothing to flag", render_pr_comment(review))
+
+    def test_an_older_receipt_does_not_confirm_the_current_commit(self) -> None:
+        data = load_case("good-small-fix")["data"]
+        data["pr"]["head_sha"] = "f" * 40
+        review = run_review(data)
+        self.assertIn("receipt-stale", [f.code for f in review.all_findings()])
+        self.assertEqual(review.matched, [])
 
     def test_the_issue_steps_become_a_checklist_when_nothing_runs_them(self) -> None:
         comment = render_pr_comment(run_review(load_case("good-small-fix")["data"]))

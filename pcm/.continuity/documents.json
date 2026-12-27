@@ -644,7 +644,7 @@
         "issue-log-format"
       ],
       "reviewed_commit": "uncommitted",
-      "reviewed_sha256": "3883fcb27b5b91adbd41a792a95cccd77dcf45f3423c5b1b44028b33f683c174",
+      "reviewed_sha256": "5b567f6b8b823eced798c1a639a4a60203780af021afc08a765d0bc88a8c9e0c",
       "summary": "The plain card, a picture sized to the change, pr-assets picture storage, the PR-versus-issue review and the verification receipt; warnings only; what an adopter configures.",
       "tasks": [],
       "title": "Plain pull requests"

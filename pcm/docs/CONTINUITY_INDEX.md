@@ -1,6 +1,6 @@
 # Continuity Document Index
 
-<!-- continuity:documents-index {"catalog_sha256":"1ec98e2ea3ac7c6090eec7e4ae1ee1c3e70735abe1861480c7dd473aa64c92f1","schema":"project-continuity.documents-index.v1"} -->
+<!-- continuity:documents-index {"catalog_sha256":"c0eb6a93a5edd3744e880332d3c6c8d4ca46d6d5d428c1289ce1074878827c33","schema":"project-continuity.documents-index.v1"} -->
 
 > Generated from `.continuity/documents.json`. Edit the JSON inventory, then run `continuity docs render`; do not edit this view directly.
 > Freshness below compares local file bytes; after `git fetch origin`, use `continuity docs find` for cached remote freshness.
@@ -418,8 +418,8 @@
 - File: [`docs/PLAIN_PULL_REQUESTS.md`](../docs/PLAIN_PULL_REQUESTS.md)
 - Local content status: **CURRENT**
 - Last reviewed at commit: `uncommitted`
-- Reviewed SHA-256: `3883fcb27b5b91adbd41a792a95cccd77dcf45f3423c5b1b44028b33f683c174`
-- Current SHA-256: `3883fcb27b5b91adbd41a792a95cccd77dcf45f3423c5b1b44028b33f683c174`
+- Reviewed SHA-256: `5b567f6b8b823eced798c1a639a4a60203780af021afc08a765d0bc88a8c9e0c`
+- Current SHA-256: `5b567f6b8b823eced798c1a639a4a60203780af021afc08a765d0bc88a8c9e0c`
 - Summary: The plain card, a picture sized to the change, pr-assets picture storage, the PR-versus-issue review and the verification receipt; warnings only; what an adopter configures.
 - Search terms: `PR`, `card`, `receipt`, `review`, `screenshot`
 - Neighboring records: `issue-log-format`
