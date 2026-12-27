@@ -202,7 +202,7 @@ class Memory:
         workspace_id: str,
         post: Callable[[str, dict[str, Any]], tuple[int, Any]],
         *,
-        graph: bool = True, scoped: bool = False,
+        graph: bool = True, scoped: bool = False, repo_spelling: str = "",
     ) -> None:
         """Keep independent failure states for meaning search and graph lookup."""
         def rows(path: str, body: dict[str, Any], name: str, limit: int) -> tuple[str, list[dict[str, Any]]]:
@@ -218,8 +218,16 @@ class Memory:
             return ("ok" if values else "empty"), values[:limit]
 
         if self.collection:
+            filters: dict[str, Any] = {"collection": self.collection}
+            if scoped:
+                # Octo applies metadata before ranking. Without this, GitHub
+                # events and pending notes can consume all five result slots.
+                spelling = repo_spelling.strip()
+                target = {"$in": [repo, spelling]} if spelling.lower() == repo and spelling != repo else repo
+                filters["metadata"] = {"repo": target, "kind": "decision", "status": "current"}
+                filters["latestVersionOnly"] = True
             self.decisions_status, matches = rows(
-                "/rag/query", {"query": query[:1200], "filter": {"collection": self.collection}, "limit": 5}, "matches", 5
+                "/rag/query", {"query": query[:1200], "filter": filters, "limit": 5}, "matches", 5
             )
             self.decisions = [item for m in matches if (item := _decision(m, repo, self.collection, scoped=scoped))]
             if matches and not self.decisions:
@@ -235,7 +243,7 @@ class Memory:
 
 def scoped_memory(
     handle: str, broker: Any, repo: str, live: dict[str, Any], query: str,
-    *, collection: str = "", namespace: str = "", graph: bool = True, read: bool = True,
+    *, collection: str = "", namespace: str = "", graph: bool = True, read: bool = True, repo_spelling: str = "",
 ) -> Memory:
     """Use a short-lived read-only lease bound to the live project's permitted development targets."""
     result = Memory()
@@ -300,7 +308,7 @@ def scoped_memory(
         workspace_id = token.get("workspaceId") or data.get("workspaceId")
         if not isinstance(workspace_id, str) or not workspace_id.strip() or data.get("workspaceId", workspace_id) != workspace_id:
             return failed("unavailable")
-        result.read(repo, query, workspace_id, request, graph=graph, scoped=True)
+        result.read(repo, query, workspace_id, request, graph=graph, scoped=True, repo_spelling=repo_spelling)
         return result
     except Exception as exc:
         return failed(_failure(exc))
