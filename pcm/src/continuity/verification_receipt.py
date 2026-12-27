@@ -238,47 +238,60 @@ def compare(body: str, head_sha: str, ci_runs: list[dict[str, Any]],
             "The verification receipt in the description cannot be read, so none of its results can be compared "
             "with CI. Write it again with `continuity verify-receipt render`; don't edit it by hand.",
         ))
-        return findings, matched
-    if receipt is None:
-        if PASS_CLAIM_RE.search(claim_text):
-            findings.append(Finding(
-                "receipt-missing",
-                "The card says checks passed, but there is no verification receipt, so that is the author's word "
-                "only. Ask the author's agent to record its checks with `continuity verify-receipt run` and add "
-                "the block it renders.",
-            ))
-        return findings, matched
+    elif receipt is None and PASS_CLAIM_RE.search(claim_text):
+        findings.append(Finding(
+            "receipt-missing",
+            "The card says checks passed, but there is no verification receipt, so that is the author's word "
+            "only. Ask the author's agent to record its checks with `continuity verify-receipt run` and add "
+            "the block it renders.",
+        ))
 
-    commit = str(receipt.get("commit", ""))
-    same = len(commit) >= 7 and (head_sha.startswith(commit) or commit.startswith(head_sha))
-    if head_sha and not same:
+    # Even when the author supplied no usable receipt, report CI's own
+    # unfinished and failed checks on the pull request and linked issue.
+    checks = _checks(receipt or {})
+    commit = str((receipt or {}).get("commit", ""))
+    same = bool(head_sha) and len(commit) >= 7 and (head_sha.startswith(commit) or commit.startswith(head_sha))
+    if receipt is not None and head_sha and not same:
         findings.append(Finding(
             "receipt-stale",
             f"The receipt was written for commit `{commit[:7] or 'unknown'}`, but this pull request is now at "
             f"`{head_sha[:7]}`. Its results describe an older version of the change.",
         ))
     pending = [run for run in runs if str(run.get("status", "completed")) != "completed"]
-    for check in _checks(receipt):
+    for check in checks:
         found = _match_ci(check, runs)
         if not found:
             findings.append(Finding(
                 "receipt-unconfirmed",
-                f"The receipt says “{_short(check.name)}” {_verb(check.result)}, but CI runs no check by that "
-                "name, so this result is the author's word only.",
+                f"The receipt says “{_short(check.name)}” {_verb(check.result)}. "
+                "GitHub has not reported a matching check for this commit.",
             ))
             continue
         done = [run for run in found if str(run.get("status", "completed")) == "completed"]
         if not done:
             continue
         ci_failed = [run for run in done if str(run.get("conclusion", "")) in CI_FAILED]
-        if check.result == "pass" and ci_failed:
+        if ci_failed:
+            name = _short(str(ci_failed[0].get("name", "")))
+            result = str(ci_failed[0]["conclusion"]).replace("_", " ")
+            claim = f"The receipt says “{_short(check.name)}” passed. " if check.result == "pass" else ""
             findings.append(Finding(
-                "receipt-contradicted",
-                f"The receipt says “{_short(check.name)}” passed, but CI's own run of "
-                f"“{_short(str(ci_failed[0].get('name', '')))}” failed on this commit. Trust CI's result.",
+                "receipt-contradicted" if claim else "ci-failed",
+                f"{claim}GitHub reported {result} for “{name}” on this commit. Trust CI's result.",
             ))
             continue
-        if check.result == "fail" and not ci_failed:
+        # A matrix can include a completed job and another job still queued.
+        # A completed check can also be skipped or neutral.
+        if len(done) < len(found):
+            continue
+        if any(run.get("conclusion") != "success" for run in done):
+            findings.append(Finding(
+                "receipt-unconfirmed",
+                f"CI did not report a pass or failure for every check matching “{_short(check.name)}”. "
+                "A skipped or neutral check cannot confirm the receipt.",
+            ))
+            continue
+        if check.result == "fail":
             findings.append(Finding(
                 "receipt-failed-ci-passed",
                 f"The receipt says “{_short(check.name)}” failed when the author ran it, but CI's run passed. "
@@ -295,8 +308,9 @@ def compare(body: str, head_sha: str, ci_runs: list[dict[str, Any]],
                         "The author may have run a different set of tests.",
                     ))
                     break
-        matched.append(f"“{_short(check.name)}” {_verb(check.result)} for the author and in CI.")
-    claimed = {id(run) for check in _checks(receipt) for run in _match_ci(check, runs)}
+        if same:
+            matched.append(f"“{_short(check.name)}” {_verb(check.result)} for the author and in CI.")
+    claimed = {id(run) for check in checks for run in _match_ci(check, runs)}
     for run in runs:
         if id(run) in claimed or str(run.get("conclusion", "")) not in CI_FAILED:
             continue
@@ -308,8 +322,7 @@ def compare(body: str, head_sha: str, ci_runs: list[dict[str, Any]],
     if pending:
         findings.append(Finding(
             "ci-pending",
-            f"{len(pending)} of CI's checks had not finished when this was written; this comment is updated "
-            "when they do.",
+            f"Checks still pending on GitHub when this review ran: {len(pending)}.",
         ))
     return findings, matched
 

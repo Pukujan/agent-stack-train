@@ -150,12 +150,13 @@ def render_pr_comment(review: Review, author: str = "") -> str:
          "blocks merging, and a person still decides."),
         "",
     ]
+    if pending:
+        lines += ["### Checks are still pending", ""]
     if look:
         lines += [f"### Please look at ({len(look)})", ""]
         lines += [f"{i}. {f.text}" for i, f in enumerate(look, 1)]
-    else:
-        lines += ["### Nothing to flag", "",
-                  "The card, the pictures, the receipt and the issue all line up with the change."]
+    elif not pending:
+        lines += ["### Nothing to flag"]
     matched = list(review.matched)
     for issue in review.issues.values():
         matched.extend(issue.matched)
@@ -180,14 +181,19 @@ def render_pr_comment(review: Review, author: str = "") -> str:
 
 def render_issue_comment(review: Review, repo: str, pr_number: int, issue_number: int, author: str) -> str:
     issue = review.issues.get(issue_number, IssueReview())
-    look = [f for f in review.all_findings() if f.code != "ci-pending"]
+    found = review.all_findings()
+    look = [f for f in found if f.code != "ci-pending"]
     about_issue = issue.findings
-    verdict = ("nothing to flag" if not look else
-               f"{len(look)} thing{'s' if len(look) != 1 else ''} to look at")
+    pending = len(look) != len(found)
+    verdict = "Checks are still pending." if pending else ""
+    if look:
+        verdict += f" The checks found {len(look)} thing{'s' if len(look) != 1 else ''} to look at (warnings only)."
+    elif not pending:
+        verdict = "The checks found nothing to flag (warnings only)."
     lines = [
         ISSUE_MARKER.format(pr=pr_number, sha=review.head_sha[:12]),
         (f"**An attempt at this issue:** pull request #{pr_number} by {safe(author, 40)}, commit "
-         f"`{review.head_sha[:7]}`. The checks found {verdict} (warnings only)."),
+         f"`{review.head_sha[:7]}`. {verdict.strip()}"),
     ]
     if about_issue:
         lines += ["", "About this issue:", ""] + [f"- {f.text}" for f in about_issue]
