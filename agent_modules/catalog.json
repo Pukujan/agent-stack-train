@@ -1,0 +1,58 @@
+{
+  "format": 1,
+  "packages": {
+    "github-writing": [
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "cgm/modules/human-sounding-writing/SKILL.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "sha256": "a22202b40b9c4235a91e3e5c98b3586544bfbb331beaec327c7df4be7ed2e029",
+        "version": "1.0.0"
+      }
+    ],
+    "handoff": [
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "pcm/docs/HANDOFF_PROTOCOL.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "sha256": "4d1c5c10ca2b6d9f29623dfc8e3feae3d3ea62e8a32d5f99e1d6709f645f9a30",
+        "version": "1.0.0"
+      }
+    ],
+    "issue-form": [
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "oio/.github/ISSUE_TEMPLATE/observational-issue.yml",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "sha256": "0e2a91de7d04664e89b8c614a1ca7c26ebf83443b7a98ce745d0bbc335cb2b15",
+        "version": "1.0.0"
+      }
+    ],
+    "visual-review": [
+      {
+        "commit": "7eddafb70bc4ec6eaf87359fedab0da2fb97e977",
+        "dependencies": {},
+        "path": "pcm/docs/PLAIN_PULL_REQUESTS.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "sha256": "3883fcb27b5b91adbd41a792a95cccd77dcf45f3423c5b1b44028b33f683c174",
+        "version": "1.0.0"
+      },
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "pcm/docs/PLAIN_PULL_REQUESTS.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "sha256": "5b567f6b8b823eced798c1a639a4a60203780af021afc08a765d0bc88a8c9e0c",
+        "version": "1.1.0"
+      }
+    ]
+  }
+}

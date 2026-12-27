@@ -1,0 +1,53 @@
+{
+  "format": 1,
+  "packages": {
+    "github-writing": [
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "cgm/modules/human-sounding-writing/SKILL.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "version": "1.0.0"
+      }
+    ],
+    "handoff": [
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "pcm/docs/HANDOFF_PROTOCOL.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "version": "1.0.0"
+      }
+    ],
+    "issue-form": [
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "oio/.github/ISSUE_TEMPLATE/observational-issue.yml",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "version": "1.0.0"
+      }
+    ],
+    "visual-review": [
+      {
+        "commit": "7eddafb70bc4ec6eaf87359fedab0da2fb97e977",
+        "dependencies": {},
+        "path": "pcm/docs/PLAIN_PULL_REQUESTS.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "version": "1.0.0"
+      },
+      {
+        "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+        "dependencies": {},
+        "path": "pcm/docs/PLAIN_PULL_REQUESTS.md",
+        "repository": "Pukujan/agent-stack-train",
+        "repositoryId": 1400832763,
+        "version": "1.1.0"
+      }
+    ]
+  }
+}

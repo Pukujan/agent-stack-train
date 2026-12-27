@@ -2,6 +2,10 @@
 
 These rules apply everywhere in this repository. Each component folder has its own `AGENTS.md` with the rules for that component; read it before you edit inside the folder. Where the two disagree, the folder's file wins inside its folder.
 
+## Equipping another project
+
+For agent tool discovery, onboarding, or `agent.json` setup, follow [the agent instructions](agent_modules/AGENTS.md). Keep the installer separate from the target project. Read its instructions first.
+
 ## Start
 
 1. Read [`README.md`](README.md) for the layout and where the move stands.

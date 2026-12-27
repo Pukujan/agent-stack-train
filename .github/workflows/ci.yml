@@ -32,6 +32,11 @@ jobs:
       - name: The train's own tests pass
         run: python scripts/test_train.py
 
+      - name: Test standalone agent modules and exercise their safeguards
+        run: |
+          python -B -m unittest discover -s agent_modules/tests
+          python -B agent_modules/tests/check_mutations.py
+
       - name: The upgrade script's tests pass
         run: python scripts/test_upgrade_adopters.py
 

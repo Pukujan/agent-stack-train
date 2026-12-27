@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "manifest": "08d2cf0cb9a5c1ea31bddf963d9932a567b007b2b898f4faa79da612c4c0ac02",
+  "packages": {
+    "github-writing": {
+      "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+      "dependencies": {},
+      "path": "cgm/modules/human-sounding-writing/SKILL.md",
+      "repository": "Pukujan/agent-stack-train",
+      "repositoryId": 1400832763,
+      "sha256": "a22202b40b9c4235a91e3e5c98b3586544bfbb331beaec327c7df4be7ed2e029",
+      "version": "1.0.0"
+    },
+    "visual-review": {
+      "commit": "f8dd39e4ea714e9b29c74f238ef1067fe0f11bb5",
+      "dependencies": {},
+      "path": "pcm/docs/PLAIN_PULL_REQUESTS.md",
+      "repository": "Pukujan/agent-stack-train",
+      "repositoryId": 1400832763,
+      "sha256": "5b567f6b8b823eced798c1a639a4a60203780af021afc08a765d0bc88a8c9e0c",
+      "version": "1.1.0"
+    }
+  }
+}

@@ -2,6 +2,8 @@
 
 > **One repository for the agent stack.** Continuity, narrative, the install surface, and the issue log ship together, so they live together and move as one version.
 
+[Try Agent Modules](agent_modules/README.md) to load writing, review, issue and handoff guidance from GitHub without an ACS account. For a coding agent, start with [the setup instructions](agent_modules/AGENTS.md).
+
 The stack is four components that have always had to move together. Each used to live in its own repository and pin the other three, and most pull requests only moved those pins. The components now sit side by side in this repository, with their history. The plan of record is [#21](https://github.com/Pukujan/agent-stack-train/issues/21).
 
 ## What is here
